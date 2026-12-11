@@ -304,31 +304,38 @@ All revocation operations queued successfully!
 >
 > 所以这条命令在生产上要当"核按钮"：只给极少数值班人/自动化，执行前确认精确前缀、**确保手里另有一个非 token store 身份**，并配合审计（第 13 章）。另外别走岔路——`vault lease revoke <单条 lease>` 用的是**另一个路径** `sys/leases/revoke/*`，它**不需要 `sudo`**，但同样需要 `update`；两者别混在一份策略里不加区分（第 12 章 12.6 有完整对照）。
 
-### 5.6 模板化策略：让一个策略适配所有团队
+### 5.6 模板化策略：按 userpass 用户名划分路径
 
-当 CI 有成百上千个 job 时，为每个 job 写一份策略不现实。Vault 允许在策略路径里用**模板变量**，取值来自登录身份（identity）：
+在 5.2 里，`alice` 只能读固定路径 `app/data/demo`。现在想让每个人管理自己的 CI 密钥：`alice` 管自己的，不能读 `bob` 的。两人的规则只有用户名不同，能不能只写一份策略？
+
+**先准备两条确实存在的数据。** 回到 5.2 创建了 `alice` 的练习环境，用管理员身份在第 4 章的 KV v2 挂载点 `app/` 下写入两个测试值。这里的 `ci/` 只是密钥路径的前缀，不是新挂载点，也不需要创建 `bob` 账号。
 
 ```bash
-cat > ci-template.hcl <<'EOF'
-path "ci/data/{{identity.entity.aliases.auth_approle_12345678.name}}/*" {
-  capabilities = ["create", "read", "update", "delete", "list"]
+vault kv put -mount=app ci/alice/build owner=alice
+vault kv put -mount=app ci/bob/build   owner=bob
+```
+
+**再把路径里变化的那一段交给 Vault 填。** 用管理员身份运行 `vault auth list`，复制 `userpass/` 那一行的 `Accessor`，替换下面的示例值 `auth_userpass_e0923547`，保留 `.name`。`{{ ... }}` 表示“当前身份在这个 userpass 挂载点下的用户名”。注意 KV v2 的两种写法：CLI 里是 `-mount=app ci/alice/build`，策略里对应 `app/data/ci/alice/build`。
+
+```bash
+vault policy write ci-template - <<'EOF'
+path "app/data/ci/{{identity.entity.aliases.auth_userpass_e0923547.name}}/*" {
+  capabilities = ["create", "read", "update", "delete"]
 }
 EOF
-vault policy write ci-template ci-template.hcl
-vault policy read ci-template
+# 给 alice 加上新策略，保留 5.2 的 app-read
+vault write auth/userpass/users/alice/policies policies=app-read,ci-template
 ```
 
-```text
-path "ci/data/{{identity.entity.aliases.auth_approle_12345678.name}}/*" {
-  capabilities = ["create", "read", "update", "delete", "list"]
-}
+**最后用 `alice` 实际读一次。** 重新登录拿到带新策略的 token，用它读取刚才写入的同一个字段：
+
+```bash
+ALICE_TOKEN=$(vault login -no-store -field=token -method=userpass username=alice password=alice-pw)
+VAULT_TOKEN="$ALICE_TOKEN" vault kv get -mount=app -field=owner ci/alice/build  # 输出 alice
+VAULT_TOKEN="$ALICE_TOKEN" vault kv get -mount=app -field=owner ci/bob/build    # 403 permission denied
 ```
 
-关键点：
-
-- `{{identity.entity.aliases.<auth_accessor>.name}}` 里的 accessor 要用**实际挂载的 accessor**（`vault auth list` 可以看到，例如 `auth_approle_b1e4acc1`），写成猜测的值不会生效；
-- 模板变量只在有 identity entity 的认证方式下才有值（AppRole、JWT、Kubernetes 等都会有）；
-- 结果就是：**同一个策略文件**，每个 job 登录后只能访问自己名字前缀下的密钥。这比给每个 job 单独建策略安全得多，也省事得多。
+两条密钥都存在，但模板在 `alice` 的请求中展开为 `app/data/ci/alice/*`，所以只有第一条能读。如果第一条也报 `403`，先核对 userpass 的 accessor，以及是否在授权后重新登录。`vault token capabilities` 可以辅助检查策略授予了哪些权限，但它不检查密钥是否存在。
 
 ### 5.7 默认策略与 ceiling
 
