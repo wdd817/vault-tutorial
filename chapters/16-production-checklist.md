@@ -94,7 +94,7 @@
 | 变化 | 说明 |
 | --- | --- |
 | `vault secrets list` 多出 `agent-registry/` | 2.x 新增的默认挂载 |
-| `vault policy list` 多出 `default-ceiling` | 2.x 新增的默认策略 |
+| `vault policy list` 多出 `default-ceiling` | 服务端从 2.0.1 起内置；2.0.0 没有这一项是正常的 |
 | 部分企业版能力出现在 UI | 仅企业版可用，OSS 不生效 |
 
 ## 三、常见坑速查（按症状查）

@@ -198,7 +198,7 @@ read, update
 
 这条规则非常有用：你可以先给一个宽泛的 `app/data/*` 读写，再用 `deny` 把几个敏感 key（例如 `app/data/root-credential`）单独挖掉。
 
-反过来，**多个策略之间不会相互削减**：如果一个 token 同时有 `app-read` 和 `app-admin`，它取并集。想削权要靠 `deny` 或 ceiling policy（见 5.7）。
+对同一条 path 规则，普通 ACL 策略授予的能力取并集，除非其中有 `deny`。给已有写权限的 token 再加一份只读策略，不会让它变成只读；要收回写权限，应移除相应授权。5.7 的 ceiling policy 用于 Agent 委托，不是普通 token 的削权机制。
 
 ### 5.5 用 `sudo` 有意识地开放控制面
 
@@ -339,21 +339,40 @@ VAULT_TOKEN="$ALICE_TOKEN" vault kv get -mount=app -field=owner ci/bob/build    
 
 ### 5.7 默认策略与 ceiling
 
-两个"不写也会有"的策略，值得认识：
+上一节，我们给 `alice` 配了 `app-read` 和 `ci-template`。现在用管理员身份列出这个 Vault 里的策略，看看除了自己写的，还有哪些是 Vault 自带的：
 
 ```bash
 vault policy list
 ```
 
+下面是本教程 2.1.1 环境中的部分输出：
+
 ```text
 app-read
+ci-template
 default
 default-ceiling
 root
 ```
 
-- **`default`**：所有 token 自动附带。内容可以在 `vault policy read default` 看到，它给了每个 token 一些必要的自助能力：`auth/token/lookup-self`、`auth/token/renew-self`、`sys/capabilities-self`、管理自己的 `cubbyhole/*`、以及 response wrapping 相关端点。**不要试图删掉默认策略**——很多客户端（包括 Vault Agent）依赖它。
-- **`default-ceiling`**（Vault 2.x 新增）：默认策略的"上限"。ceiling policy 的概念是"**子 token 无论被授予什么，都不能超过这个上限**"，是企业版做集中管控的常用手段；在 OSS 里它默认只包含极小的读权限，用来给 Agent 注册表等服务自助读取。
+`app-read` 和 `ci-template` 是我们写进去的；`root` 是 dev 模式的管理员 token 使用的内置策略。剩下两个名字都带 `default`，要看它们的作用，得看 Vault 把它们用在了哪里。
+
+> **输出有差异？** 用 `vault status` 看服务端的 `Version`。[2.0.0](https://github.com/hashicorp/vault/blob/v2.0.0/vault/policy_store.go#L279-L291) 不内置 `default-ceiling`，从 [2.0.1](https://github.com/hashicorp/vault/blob/v2.0.1/vault/policy_store.go#L298-L305) 起才有。少这一行不影响本章练习，不用补建。
+
+**`default` 给普通 token 提供自助权限。** 用上一节的 token 看看 `alice` 实际拿到了哪些策略，再用管理员身份查看 `default` 的内容：
+
+```bash
+VAULT_TOKEN="$ALICE_TOKEN" vault token lookup
+vault policy read default
+```
+
+看第一条命令输出的 `policies` 行：除了我们配给 `alice` 的 `app-read` 和 `ci-template`，还有 `default`。这是 Vault 在签发普通 token 时通常会自动附加的策略。第二条的输出里有 `auth/token/lookup-self` 的 `read` 权限，这正是 `alice` 能查自己 token 的原因。她能读业务密钥 `app/data/demo`，则是 `app-read` 的功劳。
+
+**`default-ceiling` 用在 Agent 的委托授权上。** 在企业版 [Agent Registry](https://developer.hashicorp.com/vault/ai/iam/concepts/agent-registry#authorization-ceiling) 中，Agent 代表 `alice` 读密钥时，只能在 `alice` 已有的权限内行动，还要受 Agent 注册记录上一组策略的限制。这组策略划出的范围就叫 *ceiling*（权限上限）。例如，`alice` 能读 `app/data/demo`，但上限如果只放行业务路径中的 `ci/alice/`，Agent 就不能代她读 `demo`。
+
+注册时，`default` 和 `default-ceiling` 默认并列在这组上限策略中。后者列出的是读取 Agent 自己的注册记录、读取这两份策略定义等操作。上限约束的是 **Agent 代办的请求**；本章里 `alice` 一直在用自己的 token，不涉及委托。
+
+回到练习：`vault policy list` 看的是服务端有哪些策略，`vault token lookup` 看的是当前 token 带了哪些策略。下一节拿我们自己维护的 `app-read` 做格式化和验证，不用改动内置策略。
 
 ### 5.8 策略的工程化：格式化与验证
 

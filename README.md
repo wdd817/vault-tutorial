@@ -34,7 +34,7 @@ Vault v2.1.1 (d78bbbe2d2f3d289c1ec29d431071beb23668212), built 2026-09-15T21:21:
 
 - Vault 2.x 与 1.x 在**本教程覆盖的功能**上没有破坏性差异：KV v2、策略语法、token、AppRole、Transit、PKI、审计设备、Seal/Unseal 的用法完全一致。教程里的命令在 1.21 上同样能跑通。
 - 2.x 的默认挂载表里多了一个 `agent-registry/`（Agent 注册表，主要服务企业版的 Agent 管理能力），在 `vault secrets list` 里看到它不用惊讶。
-- 2.x 的默认策略列表里多了 `default-ceiling`（默认策略上限），本教程第 5 章会讲"ceiling policy"这个概念。
+- Vault 服务端从 **2.0.1** 起内置 `default-ceiling`；2.0.0 的 `vault policy list` 没有它是正常的，不影响[第 5 章](chapters/05-policies.md)的 ACL 练习。
 - 请**不要**使用 1.x 早期版本（1.20 及以前）照抄本教程：Seal/Unseal、PKI 等章节的部分行为在旧版本上不同。用 `vault --version` 确认自己是 2.1.x 或 1.21.x。
 - Vault 2.x 有不少企业版（Enterprise）专属能力（Secrets Sync、MCP Server、Agent Registry 高级功能等）。本教程只讲 **OSS 开源版** 就能完整复现的内容，涉及企业版时都会显式标注。
 

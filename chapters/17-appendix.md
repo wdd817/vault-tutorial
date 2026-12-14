@@ -298,7 +298,7 @@ vault read sys/internal/ui/mounts/app/data/demo   # 查看路径解析结果
 
 - 全部命令实测于 **Vault v2.1.1（OSS）**，环境为 Linux + Bash；
 - 写作时的受支持版本线：**2.1.x**（2.0.x 与 1.21.x 的标准维护已结束）；
-- 1.21.x 上本教程的命令同样适用，但 2.x 新增的 `agent-registry/` 挂载与 `default-ceiling` 策略不会出现；
+- 1.21.x 上本教程的命令同样适用，但没有 2.x 示例中的 `agent-registry/` 默认挂载；`default-ceiling` 内置策略从服务端 2.0.1 起才有，1.21.x 和 2.0.0 的策略列表都不要求有它；
 - 涉及企业版能力（Secrets Sync、MCP Server、Agent Registry 高级功能、MFA 等）的地方都已显式标注。
 
 祝你玩得开心，也祝你的密钥永远短暂、可撤销、有记录。

@@ -241,7 +241,7 @@ sudo systemctl start vault
 
 - **1.21 → 2.x 的升级路径**：官方要求逐大版本升级（1.20 → 1.21 → 2.0 → 2.1），不要跳版本；
 - 升级前用 `vault version-history`（版本追踪 1.9.0 引入，该命令本身要求服务端 ≥ 1.10.0）确认集群的版本历史；
-- 2.x 会新增默认挂载（如 `agent-registry/`）与默认策略（如 `default-ceiling`），升级后 `vault secrets list` / `vault policy list` 的变化是**正常的**，不要误删；
+- 升级到 2.x 后，`vault secrets list` 里可能多出 `agent-registry/` 挂载；`default-ceiling` 是从服务端 **2.0.1** 起才内置的策略，升级到 2.0.0 时不应把它列为验收项；
 - 不要依赖"跨大版本还能原样跑"——先在预发环境把本教程第 4-13 章的验证脚本跑一遍。
 
 ## 原理：存储后端与 HA 的边界
