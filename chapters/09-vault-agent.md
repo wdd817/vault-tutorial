@@ -1,38 +1,54 @@
-# 第 9 章 Vault Agent：让应用完全不知道 Vault 的存在
+# 第 9 章 Vault Agent：自动登录、渲染配置与轮换凭据
 
 ## 需求
 
-> 我们有 30 个老服务，它们的配置读取方式五花八门：有的读环境变量、有的读 properties 文件、有的读 JSON。让每个团队都去改代码接入 Vault SDK，现实吗？
->
-> 更现实的需求是：**应用照旧读本地文件/环境变量，Vault 负责把最新密钥"送到"那个位置，并且自动完成登录、续期、重新渲染。**
+> 订单服务只会读本地配置文件。第 8 章已经让 Runner 自己登录了，能不能把登录、取值和续期也交给一个独立进程，不让每个应用都接一遍 Vault SDK？
 
-Vault Agent 就是干这个的：它是一个本地守护进程，负责 `auto-auth`（自动登录）+ `template`（把密钥渲染成文件）+ `sink`（把 token 落盘供本地使用）。
+可以。把 **Vault Agent** 放在应用旁边，让它登录 Vault，按模板写出应用认识的文件。先记住两条边界：**Agent 负责更新文件，应用负责读入新配置**；能续期的 Vault token 也有可能需要重新登录。
+
+先做 9.1–9.4，看一次密码变更如何到达本地文件。9.5 需要第 6 章的 MySQL；9.6–9.8 是三种不同的接入选择，不必全部执行。
 
 ## 动手
 
-### 9.1 准备 AppRole 凭证
+### 9.1 准备两个字段和一份新的登录凭证
 
-Agent 需要一个能自动登录的身份。用第 8 章的 AppRole：
+继续使用第 2 章的 dev 实例。在终端 B 进入独立的练习目录，确认第 5 章的 `app-read` 和第 8 章的 `ci-runner` 都还在。不要把下面生成的明文文件放进 Git。
 
 ```bash
-vault auth enable approle
-vault policy write app-read ./app-read.hcl
-vault write auth/approle/role/ci-runner \
-  token_policies=app-read \
-  token_ttl=20m \
-  token_max_ttl=1h \
-  secret_id_ttl=10m \
-  secret_id_num_uses=1
-
-vault read -field=role_id auth/approle/role/ci-runner/role-id > agent/role-id
-vault write -f -field=secret_id auth/approle/role/ci-runner/secret-id > agent/secret-id
+vault policy read app-read
+vault read auth/approle/role/ci-runner
+umask 077
+mkdir -p agent
 ```
 
-### 9.2 写一份 Agent 配置
+第 4 章回滚后的 `demo` 只有密码，模板却需要用户名和密码。先读当前版本，再按 CAS 要求写入完整记录：
+
+```bash
+VERSION=$(vault kv metadata get -mount=app -format=json demo | jq -r '.data.current_version')
+vault kv put -mount=app -cas="$VERSION" demo username=demo password=s3cr3t
+```
+
+把签发步骤写成一个 Bash 函数，稍后在**同一个终端 B** 里调用。`role_id` 可以重复读取，`secret_id` 必须每次重新签发。它只有 10 分钟有效期，所以先写好配置再调用函数。
+
+```bash
+issue_login() {
+  vault read -field=role_id "auth/approle/role/$1/role-id" > agent/role-id &&
+  vault write -f -field=secret_id "auth/approle/role/$1/secret-id" > agent/secret-id
+}
+```
+
+这里用管理员模拟第 8 章的调度器。真实部署由可信的投递方签发凭证，不要把管理员 token 交给 Agent。
+
+### 9.2 让 Agent 知道如何登录、读取和写文件
+
+把下面的配置保存为 `agent/config.hcl`。所有相对路径都从 **Agent 进程的工作目录** 算起，不是从配置文件所在的目录算起。
 
 ```hcl
-# agent/config.hcl
 pid_file = "./agent/pid"
+
+vault {
+  address = "http://127.0.0.1:8200"
+}
 
 auto_auth {
   method "approle" {
@@ -40,25 +56,27 @@ auto_auth {
     config = {
       role_id_file_path                   = "./agent/role-id"
       secret_id_file_path                 = "./agent/secret-id"
-      remove_secret_id_file_after_reading = false
+      remove_secret_id_file_after_reading = true
     }
   }
 
   sink "file" {
     config = {
       path = "./agent/token"
-      mode = 0640
+      mode = 0600
     }
   }
 }
 
-vault {
-  address = "http://127.0.0.1:8200"
+template_config {
+  static_secret_render_interval = "5s"
 }
 
 template {
-  destination = "./agent/rendered.env"
-  contents    = <<EOT
+  destination          = "./agent/rendered.env"
+  perms                = "0600"
+  error_on_missing_key = true
+  contents = <<EOT
 {{- with secret "app/data/demo" -}}
 APP_USERNAME={{ .Data.data.username }}
 APP_PASSWORD={{ .Data.data.password }}
@@ -67,131 +85,95 @@ EOT
 }
 ```
 
-> **路径约定**：本节所有命令都在**仓库根目录**执行，所以配置里的相对路径统一写成 `./agent/...`——它相对的是 **Agent 进程的工作目录**，不是配置文件所在目录（这个坑 9.3 会详细讲）。
+顺着数据流读这份配置：
 
-逐一解释：
+1. `auto_auth` 读取两个文件，向 `auth/approle/login` 换取 token。读完即删除 `secret-id` 文件，和服务端限制登录次数是两道独立的约束。
+2. `sink` 把 **Vault token** 写到 `agent/token`。本章保留它是为了检查和撤销。只读配置文件的应用不需要访问它。
+3. `template` 用 token 请求 `app/data/demo`，从 KV v2 的 `.Data.data` 中取值，把**业务配置**写到 `agent/rendered.env`。字段缺失时让渲染报错，防止把缺少用户名的配置交给应用。
+4. `template_config` 把静态值的检查间隔缩短到 5 秒，方便观察。生产环境按可接受的延迟和请求量设置。
 
-| 配置块 | 作用 |
-| --- | --- |
-| `auto_auth.method "approle"` | Agent 启动后自动用 AppRole 登录换取 token |
-| `remove_secret_id_file_after_reading = false` | 读完 secret_id 后是否删除文件；生产上可设 `true` 进一步收窄暴露面 |
-| `sink "file"` | 把 token 写到本地文件，供其他本地进程（或 Agent 的 API 代理）使用 |
-| `vault.address` | 目标 Vault 地址；可用 `VAULT_ADDR` 覆盖 |
-| `template` | 把密钥按 Go template 渲染到 `destination` |
+### 9.3 启动 Agent，验证第一次渲染
 
-### 9.3 跑起来并验证
+在终端 B 签发凭证：
 
 ```bash
+issue_login ci-runner
+```
+
+新开**终端 C**，进入同一个练习目录，保持在 `agent/` 的上一级。不要在 C 中导入管理员 token。启动 Agent，保持它在前台运行：
+
+```bash
+unset VAULT_TOKEN VAULT_ADDR
 vault agent -log-level=info -config=./agent/config.hcl
 ```
 
-> **路径相关的两个实测坑**：
->
-> 1. **`-config` 建议给绝对路径**：`vault agent -log-level=info -config=/etc/vault-agent/config.hcl`。
->    顺便澄清一个常见误解：**`vault agent` 的 flag 顺序随便写都行**——它没有位置参数，写成 `vault agent -config=config.hcl -log-level=info` 一样能正常启动。
->    `Command flags must be provided before positional arguments` 是 **Vault CLI 的通用规则**，只在**有位置参数**的子命令上触发，比如把 `vault kv get -mount=app demo` 写成 `vault kv get demo -mount=app`：
->    ```text
->    Command flags must be provided before positional arguments. The following arguments will not be parsed as flags: [-mount=app]
->    Too many arguments (expected 1, got 2)
->    ```
-> 2. **配置里的相对路径是相对于 Agent 进程的工作目录，不是配置文件所在目录**。目录不存在时会看到（下面这个 `nodir` 就是你配置里写的目录，临时文件名每次不同）：
->    ```text
->    error creating file sink: error during write check: error opening temp file in dir nodir for writing:
->    open nodir/token.tmp.187d34c0: no such file or directory
->    ```
->    解决办法：在配置里用绝对路径，或者在正确的目录下启动（用 systemd 托管时工作目录默认是 `/`，更应该写绝对路径）。本节统一**在仓库根目录启动、配置里写 `./agent/...`**，两边对得上就不会踩这个坑。
-
-启动成功后的关键日志：
+日志中的两行分别代表登录成功、模板写入成功：
 
 ```text
-[INFO]  agent.template.server: starting template server
 [INFO]  agent.template.server: template server received new token
 [INFO]  agent: (runner) rendered "(dynamic)" => "./agent/rendered.env"
 ```
 
-渲染产物（实测）：
+回到终端 B 检查。这里用的是假密码；生产检查只看文件权限、更新时间和应用状态，不打印秘密。
+
+```bash
+cat agent/rendered.env
+```
 
 ```text
 APP_USERNAME=demo
 APP_PASSWORD=s3cr3t
 ```
 
-token sink（实测，内容已脱敏）：
+### 9.4 修改一次密码，观察哪个环节发生了变化
 
-```text
-hvs.CAESII...
-```
-
-**至此，应用侧只需要 `cat agent/rendered.env` 或 `source agent/rendered.env`，一行代码都不用改。**
-
-### 9.4 它有"持续工作"的能力
-
-Agent 不是一次性渲染就结束了，它做三件事：
-
-1. **续期 token**：token 接近过期时自动 `renew`（周期 token 场景下可以长期运行）；
-2. **监听密钥变化**：模板里的 secret 一旦版本更新，自动重新渲染文件；
-3. **失败重试**：Vault 短暂不可用时按退避重试，而不是让应用崩掉。
-
-验证"密钥变化自动重渲染"（Agent 还在运行时执行）。**但注意：KV v2 的读响应 `lease_duration` 是 0**（实测），Agent 没有租约可以盯，只能按固定间隔轮询，默认约 5 分钟——不配这个间隔，`sleep 3` 后文件**不会**变（实测要等约 280 秒）。所以在模板上加一段 `template_config`：
-
-```hcl
-template_config {
-  static_secret_render_interval = "5s"
-}
-```
-
-改完重启 Agent，再跑：
+保持终端 C 运行，在终端 B 更新 `demo`。每次写之前都要重新读版本，不能复用 9.1 的旧版本号。
 
 ```bash
-vault kv put -mount=app demo username=demo password=rotated-by-ops
-sleep 10
-cat agent/rendered.env
+VERSION=$(vault kv metadata get -mount=app -format=json demo | jq -r '.data.current_version')
+vault kv put -mount=app -cas="$VERSION" demo username=demo password=rotated-by-ops
 ```
+
+等终端 C 再次出现 `rendered`，回到 B 执行 `cat agent/rendered.env`：
 
 ```text
 APP_USERNAME=demo
 APP_PASSWORD=rotated-by-ops
 ```
 
-实测（`static_secret_render_interval = "5s"`）：轮换后约 4 秒文件就更新了；把间隔调成 `60s` 对照，两次 `rendered` 日志相隔 52 秒，说明这个间隔确实生效。
+KV v2 读响应没有可续的租约，Agent 只能定期重新读取，默认约 5 分钟。这里提前配成了 5 秒，所以不用重启 Agent。**文件变了，不代表已经运行的进程会重读它**。如果应用只在启动时读一次，就要设计重载或滚动重启流程。不要把未经转义的配置当作 shell 脚本 `source`。
 
-**原理**：Agent 对"静态密钥"（KV v2 这类没有 lease 的）是按 `static_secret_render_interval` 主动轮询的，默认约 5 分钟；把它调小，轮换到文件更新的延迟就相应变短。生产上按"能接受的密钥生效延迟"取值即可，不必照抄 5s。
-
-对"轮换后要平滑生效"的服务，这比"重启才能加载新密码"安全得多。
-
-不过上面这一套有个前提：**KV v2 的密钥没有租约**，Agent 只能按固定间隔轮询。数据库账号这类**动态凭据**是另一回事——它们带 `lease_id`，Agent 会替你做掉 6.6 里的 ① 和 ②。
-
-### 9.5 有租约的密钥：Agent 自己续期、自己换号
-
-对带 `lease_id` 的响应（比如 `database/creds/*`），Agent 不靠轮询，而是**续期**：快到点时 `renew`，续到角色的 `max_ttl` 续不动时**重新申请一份**并重写文件。
-
-想亲手看这个节奏，把角色 TTL 调短即可（照 6.3 的样子建，只改两个 TTL；新角色名同样要加进连接的 `allowed_roles`）：
+做完实验，先在 C 按 `Ctrl+C` 停止 Agent，再在 B 中收回它的 token。后面切换示例时也按这个顺序收尾：
 
 ```bash
-vault write database/roles/app-agent \
-  db_name=mysql-app \
-  creation_statements="CREATE USER '{{name}}'@'%' IDENTIFIED BY '{{password}}'; GRANT SELECT ON orders.* TO '{{name}}'@'%';" \
-  default_ttl=20s \
-  max_ttl=26s
+VAULT_TOKEN="$(cat agent/token)" vault token revoke -self
 ```
 
-实测（150 秒里渲染文件变了 9 次，每次用户名都是新的）：
+### 9.5 可选：让 Agent 续租和更换数据库账号
 
-```text
-[INFO]  agent: (runner) rendered "(dynamic)" => "db.env"
-[WARN]  agent: vault.read(database/creds/app-agent): renewer done (maybe the lease expired)
-[DEBUG] agent: (runner) rendering "(dynamic)" => "db.env"
-[INFO]  agent: (runner) rendered "(dynamic)" => "db.env"
+第 6 章的 `app-short` 默认租期 30 秒，最长 2 分钟，适合观察换号。先确认 MySQL 仍在运行，且 `vault read database/roles/app-short` 能返回角色配置。**不要直接用 `ci-runner`**：它只有 `app-read`，没有取数据库凭据的权限。
+
+在终端 B 给数据库练习单独建策略和 AppRole，不改变 CI 的权限：
+
+```bash
+vault policy write db-short-read - <<'EOF'
+path "database/creds/app-short" {
+  capabilities = ["read"]
+}
+EOF
+vault write auth/approle/role/db-agent token_policies=db-short-read \
+  token_ttl=20m token_max_ttl=1h secret_id_ttl=10m secret_id_num_uses=1
 ```
 
-模板只要把 secret 路径换掉（auto_auth、sink 等配置与 9.2 相同）：
+复制 `agent/config.hcl` 为 `agent/db.hcl`，**替换**最后的 `template` 块，不要追加。数据库凭据的字段直接在 `.Data` 下，比 KV v2 少一层 `data`。
 
 ```hcl
 template {
-  destination = "/etc/myapp/db.env"
-  command     = ["systemctl", "reload", "myapp"]   # 每次渲染后执行，用来通知应用
-  contents    = <<EOT
-{{- with secret "database/creds/app-agent" -}}
+  destination          = "./agent/db.env"
+  perms                = "0600"
+  error_on_missing_key = true
+  contents = <<EOT
+{{- with secret "database/creds/app-short" -}}
 DB_USER={{ .Data.username }}
 DB_PASS={{ .Data.password }}
 {{- end -}}
@@ -199,26 +181,33 @@ EOT
 }
 ```
 
-注意数据库凭据的字段是**平铺**的（`{{ .Data.username }}`），没有 KV v2 那层嵌套的 `data`，别照抄上面的 KV 写法。
+1. 在 B 执行 `issue_login db-agent`，给新角色签发一次性凭证。
+2. 在 C 执行 `vault agent -log-level=info -config=./agent/db.hcl`。
+3. 首次渲染后，在 B 执行 `grep '^DB_USER=' agent/db.env` 记下用户名。观察几分钟，在后续渲染后再次比较用户名。
 
-> **Agent 只到文件为止。** 它保证文件里永远是当前有效的凭据，却不知道你的连接池在哪；"用新凭据重建连接"仍然要做在应用里。`command` 就是交接点：Agent 每次渲染后都会执行它（实测日志里是 `executing command ...`），换成你自己的 reload 脚本或 `systemctl reload <你的服务>` 即可。应用侧那三步（续期 → 重取 → 重建连接池）见 6.6。
+续租成功时用户名不变，不一定重写文件。到达租期上限后，Agent 会尝试重新申请，文件里出现**新用户名**才是换号的证据。要让新账号生效，可以在模板里配置 `command` 调用应用的重载脚本，按 6.6 的顺序建新池、探活、切换、排空旧池。
 
-### 9.6 一次性使用：`-exit-after-auth`
+完成后按 9.4 停止 Agent 并撤销 token。不要用刷新文件的频率推断 token 的剩余寿命：本例数据库账号在几分钟内就会更换，Agent 的登录 token 则能续到 1 小时。
 
-CI 里通常只需要"登录并渲染一次"，渲染完就可以退出：
+### 9.6 CI 任务：只渲染一次
+
+如果任务只在启动时需要配置，可以在终端 B 重新签发凭证，让 Agent 完成登录和渲染后退出：
 
 ```bash
+issue_login ci-runner
 vault agent -config=agent/config.hcl -exit-after-auth
 ```
 
-配合 `secret_id_num_uses=1`，一次 CI 运行消耗一个一次性凭证，任务结束不留活 token。
+`-exit-after-auth` 结束的是进程，不会自动撤销签发的 token。任务结束时按 9.4 收回 token，清理含明文的工作目录。退出后也不再有人续期或更新文件。
 
-### 9.7 作为服务常驻
+### 9.7 常驻服务：重启后凭什么再次登录？
 
-生产上把 Agent 交给 init 系统管理：
+一次性 `secret_id` 只能支持一次登录。即使保留原文件，Agent 重启或 token 到达 1 小时上限时，也不能再用旧值登录。常驻服务应优先复用 Kubernetes 等平台身份；继续用 AppRole 时，必须有投递方在需要重新登录时提供新凭证。
+
+下面是 Linux 的 systemd 托管示例，不属于本机实验。把配置中的地址换成生产 HTTPS 地址，文件路径改为绝对路径，确保运行用户能读凭证、能写目标目录，再安排进程启动。
 
 ```ini
-# /etc/systemd/system/vault-agent.service（Linux）
+# /etc/systemd/system/vault-agent.service
 [Unit]
 Description=Vault Agent
 After=network-online.target
@@ -227,51 +216,39 @@ After=network-online.target
 User=app
 Environment=VAULT_ADDR=https://vault.example.internal:8200
 ExecStart=/usr/bin/vault agent -config=/etc/vault-agent/config.hcl
-ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 
 [Install]
 WantedBy=multi-user.target
 ```
 
-Linux 下用 systemd（上面的 unit）托管即可；macOS 上可以用 `launchd` 写一个等价的 plist。**注意**：用 systemd 托管时服务的工作目录默认是 `/`，与交互式终端不同，配置里的所有路径都请写绝对路径。
+### 9.8 应用已经会调 Vault API：改用 Vault Proxy
 
-### 9.8 Vault Proxy：更"透明"的一种形态
+如果应用原本就发 HTTP 请求，只想把登录交给本地进程，可以用 `vault proxy`，不必先把秘密写成配置文件。下面是一条独立的本机实验路线。
 
-`vault proxy` 是 Agent 的兄弟命令，适合想保留标准 Vault API 但需要本地缓存的场景：
+> **警告**：启用 `use_auto_auth_token` 后，本地能访问监听端口的其他进程也可能借用代理的权限。只在隔离的练习环境试用，不把端口暴露到外网。
 
-```bash
-vault proxy -config=proxy/config.hcl
-# 应用把 VAULT_ADDR 指向 http://127.0.0.1:8100，其余代码不变
-```
-
-> 注意：这条命令是在**仓库根目录**执行的，而 `proxy/config.hcl` 里的相对路径（`./role-id` 等）解析到的是**进程工作目录**（也就是仓库根目录），不是配置文件所在的 `proxy/`。本节末尾给了两种起法，任选一种、并保持前后一致。
-
-`proxy/config.hcl` 与 Agent 的配置很像，但有两点必须写对：
+把下面内容保存为 `agent/proxy.hcl`，路径约定和 9.2 相同：
 
 ```hcl
-# proxy/config.hcl
-pid_file = "./pid"
+vault {
+  address = "http://127.0.0.1:8200"
+}
 
 auto_auth {
   method "approle" {
     mount_path = "auth/approle"
     config = {
-      role_id_file_path   = "./role-id"
-      secret_id_file_path = "./secret-id"
+      role_id_file_path   = "./agent/role-id"
+      secret_id_file_path = "./agent/secret-id"
     }
   }
-
   sink "file" {
     config = {
-      path = "./token"
-      mode = 0640
+      path = "./agent/token"
+      mode = 0600
     }
   }
-}
-
-vault {
-  address = "https://vault.example.internal:8200"
 }
 
 listener "tcp" {
@@ -279,70 +256,28 @@ listener "tcp" {
   tls_disable = true
 }
 
-# 关键：允许客户端不带 token，直接用 Agent 的 token 访问
 api_proxy {
   use_auto_auth_token = true
 }
 ```
 
-- **`use_auto_auth_token` 必须放在顶层的 `api_proxy {}` 块里**，放进 `cache {}` 块是无效的；
-- **auto_auth 必须有一个出口**：sink、`api_proxy.use_auto_auth_token = true`、或 `cache.cache_static_secrets = true` 三者至少有一个。都没有会直接启动失败：
-  ```text
-  error validating configuration: auto_auth requires at least one sink, api_proxy.use_auto_auth_token=true, or cache.cache_static_secrets=true
-  ```
-
-**别忘了 9.3 那条路径规则在这里同样生效**：配置里的相对路径是相对**进程工作目录**的。上面的 `./role-id`、`./secret-id` 要求你在 `proxy/` 目录里启动，并在那里准备好这两个文件（沿用 9.1 生成的即可）：
+在 B 执行 `issue_login ci-runner`，再到 C 执行 `vault proxy -config=./agent/proxy.hcl`。等代理登录成功，在 B 请求本机的 **8100** 端口，不传 `X-Vault-Token`：
 
 ```bash
-cp agent/role-id agent/secret-id proxy/   # 复用 9.1 生成的凭证
-cd proxy
-vault proxy -config=./config.hcl
+curl -fsS http://127.0.0.1:8100/v1/app/data/demo | jq -r '.data.data.username'
+# demo
 ```
 
-如果坚持在仓库根目录执行 `vault proxy -config=proxy/config.hcl`，就要把配置里的 `./role-id`、`./secret-id` 改成 `proxy/role-id`、`proxy/secret-id`（或绝对路径），否则文件读不到，日志里会一直重试：
+`use_auto_auth_token` 要放在顶层 `api_proxy` 块里。这里验证的是代理代为认证，并没有配置缓存。验证完毕后，在 C 停止代理，按 9.4 收回 token。
 
-```text
-[ERROR] proxy.auth.handler: error getting path or data from method: error="no known role ID" backoff=960ms
-```
+## 排障：沿着数据流检查
 
-实测效果：登录成功后监听 8100，**不带任何 token** 就能读到 KV：
+| 现象 | 先检查什么 |
+| --- | --- |
+| `no known role ID` / `error creating file sink` | 当前工作目录是否正确，目录是否存在，进程能否读写 |
+| `no known secret ID` / `invalid role or secret ID` | 是否为这次启动签发了匹配角色的新凭证，是否已消费或超时 |
+| 登录成功，读取返回 `403` | 角色带的是哪份策略？模板用的是 `app/data/demo` 还是 `database/creds/app-short`？ |
+| 已有 token，文件未生成 | 对照响应结构检查字段名，确认 `username` 和 `password` 都存在 |
+| 文件已变，应用仍在用旧密码 | 确认服务是否重载、连接池是否切换；不要反复重启 Agent |
 
-```bash
-curl -s http://127.0.0.1:8100/v1/app/data/demo
-# {"request_id":"...","data":{"data":{"password":"s3cr3t","username":"demo"},"metadata":{...}},...}
-```
-
-`VAULT_ADDR=http://127.0.0.1:8100 vault kv get -mount=app demo` 也能正常返回，客户端侧不需要改任何代码。它可以在本地代答一部分读请求（降低延迟、减轻服务端压力），并统一处理认证。对"客户端不想改代码、但希望走本地代理"的场景更合适。
-
-## 原理：Agent 把"最后一公里"接上了
-
-```text
-                    ┌──────────────────────── Vault 服务端
-                    │
-   Agent 进程 ──────┤ 1. auto_auth：用 AppRole/JWT/K8s 登录 → token
-   (与应用同机)      │ 2. 用 token 读取 secret（app/data/demo）
-                    │ 3. 监听 secret 版本变化
-                    ▼
-   ┌─ sink：把 token 写到文件（给本地工具用）
-   ├─ template：把 secret 渲染成 .env / properties / JSON / 证书文件
-   └─ 完成！应用继续读它的本地文件
-```
-
-这个设计解决了三个现实问题：
-
-1. **改造量**：应用不需要 Vault SDK，甚至不需要知道 Vault 存在；
-2. **凭据最小化**：AppRole 的 `secret_id` 只落在 Agent 的配置文件里（且可设为读完即删），应用拿到的是渲染后的文件；
-3. **轮换自动化**：密钥更新 → 文件更新 → 应用重载，整条链自动。
-
-## 踩坑与检查清单
-
-- **路径问题排第一**：配置里一律用绝对路径，或用 `-config` 指定绝对路径并在正确的 cwd 下启动。
-- **文件权限要收紧**：`sink` 的 `mode = 0640` 只是起点；还要确保文件属主是应用用户（`chown app:app ...`），必要时用 `chmod 0600` 进一步限制，别让密钥文件对同机其他账号可读。
-- **模板语法用 Go template**：`{{ .Data.data.username }}` 中的 `.Data.data` 是 KV v2 的嵌套结构（`data` 里还有 `data`），写错不会报错，只会渲染出空值。
-- **template 默认会"等待依赖就绪"**：依赖的 secret 不存在时 Agent 会重试而不是退出，排查时看日志里的 render 失败信息。
-- **`secret_id` 文件用 `-f` 覆盖前先确认权限**：临时文件不要落在共享目录。
-- **不写 `remove_secret_id_file_after_reading = false`，`secret_id` 文件会被删掉。** 这一项的默认值是 `true`：Agent 读一次就删，进程重启后只剩 `no known secret ID` 一直退避重试（实测）。需要重启后自动登录常驻服务，就显式写 `false`；CI 这种"用完就废"的场景反而应该保持 `true`，并配合 `secret_id_num_uses=1`。
-- **不要把 rendered 文件放到 docker 镜像层里**：它包含明文密钥，应该在启动时挂卷渲染。
-- **Agent 不是"密钥分发中心"**：它只是同机的一个客户端。跨主机的密钥投递仍然要靠 Vault 本身（各主机各自跑 Agent）。
-
-到这里，应用侧就绪了。下一章我们把 Vault 当成"加密机"来用，让**数据在数据库里也是密文**。
+到这里，订单服务已经能取到登录数据库的凭据。但数据库里保存的卡号仍可能是明文。下一章换一个问题：能不能让应用加密卡号，却拿不到加密密钥？

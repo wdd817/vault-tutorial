@@ -1,33 +1,21 @@
-# 第 5 章 策略：把"能读什么"写成代码
+# 第 5 章 策略：把“能读什么”写成代码
 
 ## 需求
 
-> 北极星电商现在有四类消费者，要求各不相同：
->
-> | 谁 | 要求 |
-> | --- | --- |
-> | `alice`（应用开发） | 只能读 `app/data/demo`，不能读生产库密码 |
-> | 订单服务 | 能读自己的配置，能列目录（便于排查），但不能写 |
-> | CI 流水线 | 能在自己的前缀下建/改/删密钥，但碰不到别人的 |
-> | 值班同事 | 能在紧急情况下撤销某类租约，但不能读任何业务密钥 |
->
-> 而且这份权限清单要能进 Git、能被 review、能被测试。
+> 开发人员 Alice 需要读 `app/demo`，但不能读生产库密码 `app/db/prod`。怎样把这个边界写进 Git，让同事能审查、CI 能验证？
 
-Vault 的答案是一份 **HCL/JSON 策略文件**。本章把策略的语法、匹配规则、优先级和验证手段讲透。
+用第 4 章留下的两条记录做对照。先写一份策略，给 Alice 登录后拿到的 token 附上它，再分别验证一次成功和一次拒绝。跑通这个最小例子后，再看目录、通配符、值班权限和按用户隔离的写法。
 
 ## 动手
 
 ### 5.1 最小可用策略：只读一个路径
 
+还记得 `vault kv get` 输出的 `Secret Path` 吗？策略中的 `path` 就写它，`capabilities` 列出允许的操作。Alice 只需要读值，不需要列目录。
+
 ```bash
-# Linux/macOS 下写出来就是 UTF-8 无 BOM，可以放心落盘再上传
 cat > app-read.hcl <<'EOF'
 path "app/data/demo" {
   capabilities = ["read"]
-}
-
-path "app/metadata/demo" {
-  capabilities = ["read", "list"]
 }
 EOF
 vault policy write app-read app-read.hcl
@@ -37,9 +25,7 @@ vault policy write app-read app-read.hcl
 Success! Uploaded policy: app-read
 ```
 
-> **为什么是这两条路径？** 因为 KV v2 读值走 `data/`，看元数据/列目录走 `metadata/`。只用 `vault kv get -mount=app demo` 的人会只写第一条，然后发现 `vault kv list` 报 403。
-
-用 `vault kv` 自己的提示来"反推"策略，是本章最实用的技巧——`-output-policy` 会打印**满足这次操作所需的最小策略**：
+如果不确定该写哪个路径，把 `-output-policy` 加在位置参数之前。CLI 会打印这条命令对应的策略示例，不会执行目标读写。先对照读值：
 
 ```bash
 vault kv get -mount=app -output-policy demo
@@ -71,21 +57,22 @@ path "app/metadata" {
 }
 ```
 
-**把 `-output-policy` 当成"策略生成器"**：先在测试环境用高权限 token 跑一遍真实命令，收集输出，再拼成最终策略。这比手写策略然后反复试错快得多。
+对比三次输出：写值还要 `create` / `update`，列根目录则要 `app/metadata` 的 `list`。即使给了 `app/metadata/demo` 的 `read`，也只是能看这一条记录的元数据。后两种需求都不属于 Alice，所以不把这些规则加入 `app-read`。
 
 ### 5.2 挂上身份并验证
+
+管理员先启用 `userpass`（用户名和密码登录），创建用户 `alice`，并指定她登录时应获得的策略：
 
 ```bash
 vault auth enable userpass
 vault write auth/userpass/users/alice password=alice-pw policies=app-read
 ```
 
-```bash
-# 用 alice 登录并拿到她的 token
-ALICE_TOKEN=$(vault login -field=token -method=userpass username=alice password=alice-pw)
-export VAULT_TOKEN=$ALICE_TOKEN
+现在模拟 Alice 登录，把返回的 token 存进变量，只用它读一次 `demo`：
 
-vault kv get -mount=app demo
+```bash
+ALICE_TOKEN=$(vault login -no-store -field=token -method=userpass username=alice password=alice-pw)
+VAULT_TOKEN="$ALICE_TOKEN" vault kv get -mount=app demo
 ```
 
 ```text
@@ -95,14 +82,13 @@ app/data/demo
 ====== Data ======
 Key         Value
 ---         -----
-password    s3cr3t
-username    demo
+password    r0tated
 ```
 
-越权访问会被明确拒绝：
+如果按第 4 章做过回滚，最新版本只有 `password`。这里要验证的是 Alice 能读到当前值。`-no-store` 不会改动本地登录记录，命令前的 `VAULT_TOKEN=...` 也只对本次调用生效。用同一个 token 再试生产库路径：
 
 ```bash
-vault kv get -mount=app db/prod
+VAULT_TOKEN="$ALICE_TOKEN" vault kv get -mount=app db/prod
 ```
 
 ```text
@@ -117,15 +103,14 @@ Code: 403. Errors:
 
 > **看错误里的 URL**：`/v1/app/data/db/prod`。Vault 报错时一定会告诉你**它实际请求的路径**，这是排查 403 的第一手线索。
 >
-> **退出码**：权限拒绝时 CLI 返回 `2`（不是 1）。脚本里判断"是不是权限问题"可以用它。
+> 本次退出码是 `2`，其他服务端错误也可能返回 `2`。要确认是拒绝访问，还要看 `403` 和 `permission denied`。
 
 用 root 替 alice 做能力查询（排障必备）：
 
 ```bash
-export VAULT_TOKEN=root
-vault token capabilities $ALICE_TOKEN app/data/demo      # read
-vault token capabilities $ALICE_TOKEN app/data/db/prod   # deny
-vault token capabilities $ALICE_TOKEN app/metadata/demo  # list, read
+vault token capabilities "$ALICE_TOKEN" app/data/demo      # read
+vault token capabilities "$ALICE_TOKEN" app/data/db/prod   # deny
+vault token capabilities "$ALICE_TOKEN" app/metadata      # deny
 ```
 
 ### 5.3 路径匹配：`+` 与 `*`
@@ -137,7 +122,7 @@ vault token capabilities $ALICE_TOKEN app/metadata/demo  # list, read
 | `kvteam/+/config` | `+` 匹配**恰好一个**路径段 | ✅ | ❌ |
 | `kvteam/*` | `*` 匹配**任意长度的剩余部分**（只能出现在末尾） | ✅ | ✅ |
 
-实测：
+为了看清两条规则同时匹配时谁生效，给它们不同的能力。下面直接查权限，无需真的创建 `kvteam/` 挂载：
 
 ```bash
 cat > wildcard-demo.hcl <<'EOF'
@@ -156,7 +141,7 @@ vault token capabilities $TOKEN kvteam/a/b/config    # list
 vault token capabilities $TOKEN kvteam/a             # list
 ```
 
-注意第三条：`kvteam/a` 只命中 `kvteam/*` 的 `list`，不会命中 `+/config` 的 `read`。**`*` 是"前缀通配"，不是"递归目录通配"**——它同时也匹配中间层级的路径。
+第一条最值得看：两个模式都能匹配 `kvteam/a/config`，结果却只有 `read`。Vault 在这两个不同的模式中选中了优先级更高的 `kvteam/+/config`，没有把另一个模式的 `list` 加进来。后两条都只匹配 `kvteam/*`。
 
 ### 5.4 capabilities 全表与优先级
 
@@ -173,7 +158,7 @@ vault token capabilities $TOKEN kvteam/a             # list
 | `sudo` | 访问受保护的 `sys/` 端点 | 撤销租约、管理挂载 |
 | `deny` | 显式拒绝 | 覆盖更宽的通配规则 |
 
-**优先级规则（实测验证）：`deny` 永远赢。**
+**先选路径规则，再看能力。** 对同一个匹配模式，多份策略的能力取并集，其中的 `deny` 优先。对不同的模式，要先比较路径优先级。例如，用精确路径从通配授权中排除一项：
 
 ```bash
 cat > deny-wins.hcl <<'EOF'
@@ -196,113 +181,42 @@ deny
 read, update
 ```
 
-这条规则非常有用：你可以先给一个宽泛的 `app/data/*` 读写，再用 `deny` 把几个敏感 key（例如 `app/data/root-credential`）单独挖掉。
+`secret-x` 命中精确的拒绝规则，`demo` 只命中通配授权。反过来，不能指望一条宽泛的 `deny` 一定盖过更具体的允许规则。也别给已有写权限的 token 追加一份同路径的只读策略来“收权”：要撤掉原来的写授权。
 
-对同一条 path 规则，普通 ACL 策略授予的能力取并集，除非其中有 `deny`。给已有写权限的 token 再加一份只读策略，不会让它变成只读；要收回写权限，应移除相应授权。5.7 的 ceiling policy 用于 Agent 委托，不是普通 token 的削权机制。
+### 5.5 值班权限：什么时候需要 `sudo`？
 
-### 5.5 用 `sudo` 有意识地开放控制面
+值班同事需要在事故时批量收回某个角色签发的临时凭据。每份凭据有一个租约编号，编号的开头标明它来自哪个角色。比如 `database/creds/app-readonly/…` 就是下一章要创建的只读账号。第 12 章再处理真正的租约，这里只验证授权。
 
-有些 `sys/` 端点被 Vault 保护，必须显式给 `sudo`。典型例子是"值班同事要能紧急批量撤销租约"：
-
-```bash
-cat > lease-admin.hcl <<'EOF'
-path "sys/leases/revoke-prefix/*" {
-  capabilities = ["sudo", "update"]
-}
-EOF
-vault policy write lease-admin lease-admin.hcl
-```
-
-这一节的价值全在"**证明了 `sudo` 是硬门槛，而不是装饰**"。下面两步走的验证，第 1 步不产生任何副作用，第 2 步需要在**一次性的 dev Vault** 上做。
-
-#### 第 1 步：用 capabilities 静态查证（随时可做，不会撤销任何东西）
-
-写两份**只差 `sudo` 一个词**的策略，然后问 Vault：同一个路径，我的 token 到底有什么能力？
+批量撤销要调用受保护的路径。给两个临时 token 配置相同的路径，一个只有 `update`，另一个额外有 `sudo`。为了不影响后面的练习，只授权一个**没有签发过任何凭据的测试前缀**：
 
 ```bash
-# 对照组：只有 update，没有 sudo
-cat > lease-admin-nosudo.hcl <<'EOF'
-path "sys/leases/revoke-prefix/*" {
+vault policy write lease-admin-nosudo - <<'EOF'
+path "sys/leases/revoke-prefix/database/creds/acl-test" {
   capabilities = ["update"]
 }
 EOF
-vault policy write lease-admin-nosudo lease-admin-nosudo.hcl
-
-# 两个调用者
+vault policy write lease-admin - <<'EOF'
+path "sys/leases/revoke-prefix/database/creds/acl-test" {
+  capabilities = ["update", "sudo"]
+}
+EOF
 NO_SUDO=$(vault token create -policy=lease-admin-nosudo -ttl=20m -field=token)
 SUDO=$(vault token create -policy=lease-admin -ttl=20m -field=token)
-
-# 同一个路径，能力不同
-vault token capabilities $NO_SUDO sys/leases/revoke-prefix/auth/token/create
-vault token capabilities $SUDO    sys/leases/revoke-prefix/auth/token/create
+PREFIX=database/creds/acl-test
+vault token capabilities "$NO_SUDO" "sys/leases/revoke-prefix/$PREFIX"  # update
+vault token capabilities "$SUDO"    "sys/leases/revoke-prefix/$PREFIX"  # sudo, update
 ```
 
-```text
-update
-sudo, update
-```
-
-> `sudo` 会**原样出现在 capabilities 查询结果里**——这就是"这个策略到底开没开控制面"最便宜的验收方式，CI 里也可以直接断言它（见 5.8）。
-
-#### 第 2 步：动态对照（先备好可弃的 token，再按核按钮）
-
-`revoke-prefix` 是幂等且不可逆的，而且它的打击面比"前缀下的租约"更大：**只要是 token store（`auth/token/create`）创建的 token，包括 root、包括带 `sudo` 的调用者自己，都会一起被撤掉。** 唯一能活下来的是**通过其它认证方式登录**得到的身份（userpass、AppRole 等，见第 8 章）。所以演练前必须先备好这样一个身份；dev 模式默认只有 root 这一种身份，这条命令在 dev 里跑完就等于"环境当场失效、只能重启 Vault"。下面只把三个可弃 token 当作靶子。
+`capabilities` 告诉你策略给了什么，并不告诉你端点要求什么。只在本书的 dev 环境执行下面这组对照，保持 `PREFIX` 不变：
 
 ```bash
-# 1. 祭品：三个只用于本次实验的 token，记录完整 token 方便事后逐条验证
-V1=$(vault token create -policy=default -ttl=20m -field=token)
-V2=$(vault token create -policy=default -ttl=20m -field=token)
-V3=$(vault token create -policy=default -ttl=20m -field=token)
-sleep 2   # 给 expiration manager 一点登记租约的时间，否则下面可能列不到
-
-echo "撤销前："   # 注意：列出的是租约 ID，不是 token 的 accessor；格式是混的——root 那条是裸 40 位 hex，vault token create 出来的是 h + 64 位 hex
-vault list sys/leases/lookup/auth/token/create
-
-# 2. 对照 A：没有 sudo → 403
-VAULT_TOKEN=$NO_SUDO vault lease revoke -prefix auth/token/create
-echo "exit=$?   ← 权限拒绝时 CLI 返回 2，脚本里可以用它区分'没权限'和'出错'"
-
-# 3. 对照 B：带 sudo → 成功（命令和上面一字不差）
-VAULT_TOKEN=$SUDO vault lease revoke -prefix auth/token/create
-echo "exit=$?"
-
-# 4. 收尾断言：撤销真的落地了吗（用祭品自己的 token 去查，被撤了必然查不到）
-for t in $V1 $V2 $V3; do
-  VAULT_TOKEN=$t vault token lookup >/dev/null 2>&1 \
-    && echo "FAIL  ${t:0:16}… 还活着" \
-    || echo "ok    ${t:0:16}… 已失效"
-done
+VAULT_TOKEN="$NO_SUDO" vault lease revoke -prefix "$PREFIX"  # 预期 403
+VAULT_TOKEN="$SUDO"    vault lease revoke -prefix "$PREFIX"  # 预期 queued successfully
 ```
 
-实测对照 A：
+即使前缀下没有租约，Vault 也会先检查权限。第二条成功只说明请求获准入队，不说明收回了多少份凭据。`sudo` 也不能替代 `update`，两者缺一不可。
 
-```text
-Error revoking leases with prefix auth/token/create: Error making API request.
-URL: PUT http://127.0.0.1:8200/v1/sys/leases/revoke-prefix/auth/token/create
-Code: 403. Errors:
-* 1 error occurred:
-	* permission denied
-```
-
-实测对照 B（同一条命令，只换了 token）：
-
-```text
-All revocation operations queued successfully!
-```
-
-两句提醒，都是实测踩出来的：
-
-- **返回"queued successfully"不等于"已经撤完"。** 它的语义是"排进撤销队列了"，真正的撤销由 expiration manager 执行。所以收尾要用 `vault token lookup`（不带参数即查自己，或 `vault lease lookup`）逐条确认，别只看那句 Success。
-- **`revoke-prefix` 的成败与"前缀下有几条租约"无关。** 前缀为空时同样返回成功——权限检查在撤销逻辑**之前**，这正是我们能用它做安全对照实验的原因。不过这个结论只在**调用者本身仍然有效**时成立：调用者一旦已经被撤销（对照 B 之后紧接着再执行一次同一条命令），拿到的是 `Code: 403`、`* 2 errors occurred: * permission denied * invalid token`。
-
-> ⚠️ **真实演练中的教训（触发条件很重要）**：`vault lease revoke -prefix auth/token/create` 会撤销**该前缀下的所有租约**，包括**正在发起这次调用的那个 token**。
->
-> 我实测过两种情形，差别不在"是不是 root"，而在**token 是从哪来的**：
->
-> - **token store 创建的**（`vault token create`，含 root、含带 `sudo` 的调用者、含 `-orphan` 的子 token）：**全部一起被撤销**。原因就在那个列表里——**root 自己的租约同样登记在 `auth/token/create/<40 位 hex>` 下**：在一个全新 dev 实例上（当时只有 root 一个 token），`vault list sys/leases/lookup/auth/token/create` 就只列出这一条，用 `vault write sys/leases/lookup lease_id=auth/token/create/<hash>` 能看到它的 `issue_time` 与 root 的 `creation_time` 是同一时刻、`expire_time` 为 `null`。所以**无论谁来按这个按钮，root 都会一起失效**。注意列表里列的是**租约 ID**（`auth/token/create/<hash>` 形式），不是 token 的 `accessor`——root 的 accessor 不会出现在这个列表里，别拿它当"root 安全"的依据。撤销之后所有请求都变成 `403 + invalid token`，环境当场失效；
-> - **其它认证方式登录得到的**（例如 userpass / AppRole 登录）：**不受影响**。这类 token 的租约在 `auth/userpass/login/<user>` 之类的路径下，不在被撤前缀里，而且撤销后还能继续重建策略、再发新 token。
->
-> 所以这条命令在生产上要当"核按钮"：只给极少数值班人/自动化，执行前确认精确前缀、**确保手里另有一个非 token store 身份**，并配合审计（第 13 章）。另外别走岔路——`vault lease revoke <单条 lease>` 用的是**另一个路径** `sys/leases/revoke/*`，它**不需要 `sudo`**，但同样需要 `update`；两者别混在一份策略里不加区分（第 12 章 12.6 有完整对照）。
+> **警告**：不要把测试前缀换成 `auth/token/create`。它会匹配通过 token store 创建的 token，在本书的 dev 实例中连 root 和调用者自己都可能被撤销。实际值班时，先核对租约清单，再按具体业务角色授权。
 
 ### 5.6 模板化策略：按 userpass 用户名划分路径
 
@@ -380,22 +294,18 @@ vault policy read default
 vault policy fmt ./app-read.hcl      # 统一缩进（只改本地文件）
 vault policy write app-read ./app-read.hcl
 vault policy read app-read
-vault policy delete app-read
+test "$(vault token capabilities "$ALICE_TOKEN" app/data/demo)" = read && echo '允许读 demo'
+test "$(vault token capabilities "$ALICE_TOKEN" app/data/db/prod)" = deny && echo '拒绝读生产库'
 ```
 
-> **实测踩坑：从外部拷过来的策略文件可能带 BOM。** Linux/macOS 下自己写出的策略文件默认就是 UTF-8 无 BOM（`cat > app-read.hcl <<'EOF' ... EOF` 写出来的一定干净），直接 `vault policy write` 就行；但如果文件是别人用会写 BOM 的编辑器保存后拷过来的，开头可能混进 `EF BB BF`，Vault 解析时会报：
-> ```text
-> failed to parse policy: At 1:1: illegal char
-> ```
-> 排查与修复：
-> 1. 看开头三个字节：`head -c 3 app-read.hcl | xxd` 打出 `efbb bf` 就是带 BOM；
-> 2. **真正有效的修复**：去掉 BOM —— `sed -i '1s/^\xEF\xBB\xBF//' app-read.hcl`；
-> 3. ⚠️ **注意 `vault policy write app-read - < app-read.hcl` 这个"从标准输入喂"的写法并不能修 BOM**：它把同一份带 BOM 的字节原样递给 Vault，失败文案与原错误一字不差（`Code: 400. Errors: * failed to parse policy: At 1:1: illegal char`，exit=2）。它省的是"落盘"这一步，不是"去 BOM"这一步——去 BOM 还得靠上面第 2 步。
+应当看到两行确认信息。**保留 `app-read` 和 `alice`**：第 7–9 章会复用它们。删除策略会影响已经带有这个策略名的 token。
+
+> **遇到 `failed to parse policy: At 1:1: illegal char`？** 如果文件来自其他编辑器，检查开头是否有 UTF-8 BOM（`EF BB BF`）。用编辑器另存为 UTF-8 无 BOM 后再上传；改用标准输入不会自动去掉这三个字节。
 
 把策略文件放进 Git，并在 CI 里做两件事：
 
 1. `vault policy fmt` + `git diff --exit-code`：禁止未格式化的策略合入；
-2. 在**隔离的测试 Vault**上 `vault policy write` + 针对关键路径跑一组 `vault token capabilities` 断言（下节给脚本）。
+2. 在**隔离的测试 Vault** 上上传策略，针对关键路径分别断言允许和拒绝。断言失败要让任务失败，第 16 章给出脚本示例。
 
 ## 原理：一次请求的策略判定过程
 
@@ -403,28 +313,28 @@ vault policy delete app-read
 请求：GET /v1/app/data/demo（token 携带策略 app-read、default）
   │
   ├─ 1. 合并 token 的所有策略（app-read + default + 身份附加策略）
-  ├─ 2. 找出所有能匹配 "app/data/demo" 的 path 规则
+  ├─ 2. 选择匹配 "app/data/demo" 的最高优先级路径模式
   │       命中：app-read 的 path "app/data/demo" → read
-  ├─ 3. 若任意一条命中规则包含 deny → 直接拒绝（deny 优先）
+  ├─ 3. 没有匹配，或选中模式的能力包含 deny → 拒绝
   ├─ 4. 否则取并集，判断是否包含本次操作需要的能力（GET → read）
-  └─ 5. 允许 → 交给 KV 引擎；拒绝 → 403 并写审计
+  └─ 5. 允许 → 交给 KV 引擎；拒绝 → 403（启用审计后可查记录）
 ```
 
-"能力检查"永远发生在**引擎之前**，所以策略是 Vault 里唯一的授权真相来源。这也是为什么路由错、路径错会表现为"策略不生效"——它其实一直在生效，只是匹配的路径和你以为的不一样。
+策略决定请求能否进入引擎。放行以后，引擎还会检查请求本身是否有效。例如第 4 章的 CAS 版本冲突，即使有写权限也会返回 `400`。所以要分开查“允许写吗”和“为什么这次写入失败”。
 
 ## 踩坑与检查清单
 
 - **只写 `data/` 不写 `metadata/`**，结果 `vault kv list` 403。列目录需要 `metadata/` 的 `list`。
 - **路径用 CLI 别名而不是 API 真实路径**。`app/demo` 不等于 `app/data/demo`。
-- **`+` 与 `*` 混用导致过宽授权**。例如 `path "app/*"` 会让你意外拿到 `app/metadata/*`、`app/delete/*`、`app/destroy/*` 的权限，包括**彻底销毁**——生产上要把 `destroy` 单独排除：
+- **路径范围过宽。** 给 `app/*` 授予 `update`，可能连 `app/destroy/*` 都允许了。优先只授权需要的子路径；如果已有宽泛授权，可显式排除销毁路径并验证结果：
   ```hcl
   path "app/destroy/*" {
     capabilities = ["deny"]
   }
   ```
 - **update 不等于只读**：`transit/encrypt/<key>` 用的是 `update` 能力，别给成 `read`。
-- **`sudo` 是最危险的能力**，只给自动化或极少数值班账号，并确保审计开启。**只有 `sys/leases/revoke-prefix/*`（按前缀批量撤销）需要 `sudo`**；单条撤销的 `sys/leases/revoke/*` **不需要**，给 `update` 即可（实测：同一条命令，带 `sudo` 与不带 `sudo` 的结果完全一样）。别给 `sys/leases/*` 一把梭全开，那等于把核按钮塞给了每个值班同事。
-- **策略变更不会自动重建 token**：token 的权限在请求时按**当前策略**实时计算，所以改了策略立即生效（不需要重新登录），反过来说——**下线权限时别忘了同时撤销旧 token**（第 7 章）。
-- **验证方式固定为 `vault token capabilities`**：新写一份策略，至少对"该允许的路径"和"该拒绝的路径"各断言一次。
+- **按操作授予 `sudo`。** 批量撤销和列出租约清单需要，单条撤销不需要。按具体前缀授权，详见 12.6。
+- **改策略内容和改用户名下的策略列表不同。** 前者会影响已带该策略的 token；后者像 5.6 那样要重新登录，才能拿到新的策略列表。收权时别忘了检查旧 token。
+- **验证允许和拒绝两面。** 用 `vault token capabilities` 查授权，再用实际读写核实结果。
 
-下一章我们把"应用怎么自己拿到密钥"这件事推到极致：让数据库密码根本不存在。
+策略能阻止 Alice **下次读取**密码，但收不回她已经拿到的副本。下一章改用短期数据库账号，让每份凭据都能单独失效。暂时没有 MySQL 的读者可以直接去第 7 章，先看 Vault token 本身如何过期和撤销。

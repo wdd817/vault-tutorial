@@ -6,7 +6,7 @@
 >
 > 在上线评审前，你需要一份能逐条打勾的清单，以及一份"出问题时先看什么"的排障手册。
 
-本章把前面 15 章的内容压缩成**可执行**的清单，并给出升级与排障流程。
+上线前用第一节检查配置和演练记录，变更时按第二节安排升级，遇到故障直接查第三节。第四、五节把一次性评审变成日常检查。**能打勾的依据是验证结果**，例如“恢复后查到了快照时的值”，而不只是“配置了备份”。
 
 ## 一、上线前检查清单
 
@@ -28,19 +28,19 @@
 ### 3. Seal / Unseal
 
 - [ ] `vault operator init` 在**安全环境**执行，`-format=json` 的输出不落盘；
-- [ ] unseal key 按门限方案**分人分地保管**（例如 3-of-5），并记录"谁能提供哪一份"；
-- [ ] 生产优先用**自动解封**（云 KMS / HSM / Transit），并把 KMS 权限纳入评审；
+- [ ] 手动解封时，unseal key 按门限方案**分人分地保管**（例如 3-of-5），并记录谁能提供哪一份；
+- [ ] 自动解封时，分开保管 recovery keys，并验证 KMS 或上游 Vault 的权限、网络和故障恢复方案；
 - [ ] **root token 已撤销**；日常靠受限身份，必要时 `vault operator generate-root`；
 - [ ] 演练过：真重启 + 真解封 + 数据可读。
 
 ### 4. 认证与授权
 
-- [ ] 人用 **OIDC/LDAP**（不是 userpass），离职即失效；
+- [ ] 人用 **OIDC/LDAP**，离职时禁止再次登录，并收回仍然有效的 token；
 - [ ] 机器按场景选 **Kubernetes / JWT-OIDC / AppRole**，优先无长期密钥的方案；
 - [ ] 没有长期存在的 root 或高权 token；
 - [ ] 所有 token 都设置了 `ttl` 或 `period`（没有"永不过期"的 token）；
-- [ ] AppRole 的 `secret_id` 一律设置 `secret_id_ttl` 与 `secret_id_num_uses`（建议 1）；
-- [ ] 策略按**最小权限**编写，并对 `app/destroy/*`、`sys/*`、`database/config/*` 等危险路径显式 `deny`；
+- [ ] AppRole 的 `secret_id` 设置了有效期与使用次数；常驻 Agent 在重启和 token 到期后都能重新登录；
+- [ ] 按操作和路径授予**最小权限**，验证业务身份不能销毁历史版本、修改审计配置或管理数据库连接；
 - [ ] 关键策略有单元测试（`vault token capabilities` 断言）。
 
 ### 5. 密钥与轮换
@@ -51,13 +51,13 @@
 - [ ] 静态密钥有明确的**轮换周期和责任人**；
 - [ ] 数据库引擎用 `rotate-root` 接管管理员密码（并演练过恢复）；
 - [ ] Transit 密钥配置了 `auto_rotate_period`，历史密文有 `rewrap` 计划；
-- [ ] PKI 证书 TTL 短（小时/天级），有自动续期（Agent 模板）；
+- [ ] PKI 证书到期前自动重新签发，验证服务重载后实际使用的是新证书；
 - [ ] PKI 角色设置了 `allowed_domains`，**不允许任意域名**。
 
 ### 6. 审计与监控
 
-- [ ] **至少一个审计设备**，且日志推到 Vault 主机之外；
-- [ ] 监控"审计设备是否仍然启用"（Vault 允许关闭最后一个设备，见第 13 章）；
+- [ ] 启用审计并把日志推到 Vault 主机之外，验证一条通道故障时还有可写的独立通道；
+- [ ] 监控设备配置和各接收端的日志连续性，演练过全部通道不可写时的恢复流程（第 13 章）；
 - [ ] 监控：节点解封状态、active/standby、Raft quorum、存储容量、请求延迟与 5xx；
 - [ ] 对"root 登录""策略变更""审计设备变更""revoke-prefix"这类高危操作设置告警。
 
@@ -70,7 +70,7 @@
 
 ### 8. 版本与变更
 
-- [ ] 版本在受支持范围内（写作时 **2.1.x** 是当前受支持线，2.0 与 1.21 的标准维护已结束）；
+- [ ] 已核对生产版本的支持周期、目标版本的升级说明和已知问题；
 - [ ] 有预发环境，且升级前在预发跑过一遍本教程的关键验证命令；
 - [ ] `vault version-history` 输出已归档。
 
@@ -79,15 +79,15 @@
 ```text
 ① 阅读目标版本的 release notes / breaking changes
      https://developer.hashicorp.com/vault/docs/updates/release-notes
-② 备份：vault operator raft snapshot save pre-upgrade.snap
-③ 预发环境升级 + 回归（至少覆盖：KV 读写、动态凭据申请、Agent 渲染、审计持续写入）
+② 在预发环境演练升级和恢复，验证 KV 读写、动态凭据申请、Agent 渲染和审计
+③ 生产变更前保存快照：vault operator raft snapshot save pre-upgrade.snap
 ④ 生产逐个节点升级：先 standby，再 active
      每升一个节点：等它重新加入集群 → 解封 → 确认 vault operator raft list-peers 正常
 ⑤ 全量验证：auth list / secrets list / 关键业务读写 / 动态凭据可用
 ⑥ 观察 24 小时：错误率、延迟、租约撤销是否正常
 ```
 
-**升级路径规则**：不要跨大版本跳（例如 1.20 直接到 2.1）。按 `1.20 → 1.21 → 2.0 → 2.1` 逐级走。
+升级路径以目标版本的官方说明为准，不要假定任意两版都能直接升级。如果节点未重新加入、集群失去多数派或业务验证失败，暂停后续节点的变更，按预先演练的恢复方案处理。
 
 **升级后可能看到的"正常变化"**（以 1.21 → 2.1 为例）：
 
@@ -105,13 +105,15 @@
 | `Code: 503 ... Vault is sealed` | 服务被加封（重启后未解封） | `vault status` → `vault operator unseal` |
 | `Code: 403 permission denied` | 策略路径与实际 API 路径不一致 | 看报错里的 URL；用 `vault token capabilities` 对照 |
 | `Code: 404 unsupported path` | 路径/引擎类型写错（例如 raft 命令用在 file 存储） | 用 `vault path-help <path>` 查真实路由 |
-| KV v2 `kv get` 无数据但退出码 0 | 该版本被**软删除** | 看 metadata 的 `deletion_time`；必要时 `kv undelete` |
-| `Code: 400 ... * check-and-set parameter did not match the current version`（首次写入、`cas_required=true` 且不带 `-cas` 时是 `* check-and-set parameter required for this call`） | 挂载设置了 `cas_required`，写入没带正确版本 | 先 `kv metadata get` 看 `current_version` |
+| KV v2 `kv get` 无数据但退出码 0 | 该版本可能被软删除或销毁 | 看 `deletion_time` 和 `destroyed`；只有软删除能 `undelete` |
+| `check-and-set parameter did not match` 或 `required for this call` | 版本冲突，或记录、挂载要求 CAS 但写入未带版本号 | `kv metadata get` 查 `current_version`，核对新内容再写 |
 | `Command flags must be provided before positional arguments` | Vault CLI 要求 flag 写在位置参数之前 | 把 `-field=`、`-mount=` 等提前 |
 | Agent 报 `error creating file sink` / 找不到文件 | 相对路径基于**进程工作目录**而非配置文件目录 | 全部改绝对路径 |
 | `database/config` 写入失败 | 后端连不上（Vault 会立即验证连接） | 先确认数据库可达与凭据正确 |
 | `secret-id/accessor/.../destroy` 返回 404 | AppRole 正确路径是 `secret-id-accessor/destroy` | 参照第 8 章 |
-| 用假 JWT 登录报 `malformed jwt` / 缺 bound 约束 | 角色没配 `bound_audiences` 等绑定条件 | 至少加一个绑定条件 |
+| JWT 登录报 `malformed jwt` | 令牌格式不正确 | 核对传给登录接口的是否为完整 JWT |
+| 创建角色报 `must have at least one bound constraint` | 未配置绑定条件 | 核对 `bound_audiences`、`bound_claims` 或 `bound_subject` |
+| 常规请求和审计管理同时报 `500 internal error` | 可能所有审计通道都不可写 | 先查服务日志、磁盘和接收端，恢复至少一条写入通道 |
 | 全部请求突然 403 且 token 无效 | `vault lease revoke -prefix` 撤销的范围误伤了自己的父 token（`vault token revoke` **没有** `-prefix`，写了会报 `flag provided but not defined: -prefix`） | 用另一个身份登录并审计 `sys/leases/revoke-prefix/<prefix>` |
 | 重启后数据"消失" | 用了 dev 模式（inmem） | 换非 dev + Raft/file 持久化存储 |
 | `raft snapshot save` 报 404 | 存储不是 Raft | 确认存储类型，或改用文件级备份 |
@@ -128,14 +130,15 @@
 
 ## 五、把本教程变成你自己的验证脚本
 
-前面每一章的命令都可以固化成脚本，在预发环境定期跑一遍。最小集合：
+先做一个只读的冒烟检查：确认服务可用、允许的路径有数据、禁止的路径确实被策略拒绝。**用只有 `app-read` 和默认策略的测试身份**，由运行环境注入 `VAULT_ADDR` 和 `VAULT_TOKEN`。不要把管理员 token、真实密码或某次实验的地址写进脚本。
 
 ```bash
 #!/usr/bin/env bash
 # vault-smoke-test.sh（示意：需要按环境替换地址与身份）
 set -euo pipefail
 
-export VAULT_ADDR=https://vault.example.internal:8200
+: "${VAULT_ADDR:?请指定预发实例地址}"
+: "${VAULT_TOKEN:?请注入受限的测试 token}"
 
 # 1. 服务可用且已解封
 vault status >/dev/null || { echo 'vault unavailable or sealed' >&2; exit 1; }
@@ -146,34 +149,24 @@ vault status >/dev/null || { echo 'vault unavailable or sealed' >&2; exit 1; }
 vault kv get -format=json -mount=app demo | jq -e '.data.data' >/dev/null \
   || { echo 'app/data/demo unreadable' >&2; exit 1; }
 
-# 3. 越权必须被拒
-if vault kv get -mount=app db/prod >/dev/null 2>&1; then
-  echo 'over-permission detected' >&2; exit 1
-fi
+# 3. 查询必须成功，且结果必须是 deny；网络错误或路径不存在不能冒充权限拒绝
+CAPS=$(vault token capabilities app/data/db/prod)
+[ "$CAPS" = deny ] || { echo 'unexpected access to app/data/db/prod' >&2; exit 1; }
 
-# 4. 动态凭据能申请
-vault read database/creds/app-readonly >/dev/null || { echo 'dynamic creds failed' >&2; exit 1; }
-
-# 5. 审计设备仍然启用
-#    注意两点：没有设备时返回的是 {} 且退出码为 0；另外 sys/audit 是 sudo 保护的路径，
-#    这一步的身份必须带 sudo（或直接用 root），否则会 403 permission denied
-AUDIT_N=$(vault audit list -format=json | jq 'length' 2>/dev/null || echo 0)
-[ -n "$AUDIT_N" ] || AUDIT_N=0
-[ "$AUDIT_N" -ne 0 ] || { echo 'no audit device enabled' >&2; exit 1; }
-
-# 6. Agent 渲染出的密钥文件是最新的
-#    （在你的部署里替换为实际检查）
-
-echo '所有冒烟检查通过'
+echo '服务状态和 KV 权限检查通过'
 ```
 
-**把这套脚本接进 CI/定时任务**，你就在"上线之后"仍然持续验证本书讲过的每一条保证。
+这段脚本只检查一种身份的权限边界。其他检查按职责拆开，避免为了跑通一个脚本，把管理员权限也发给业务服务：
 
-## 踩坑与检查清单（本章元清单）
+| 检查 | 执行方 | 通过条件 |
+| --- | --- | --- |
+| 动态凭据 | 独立的数据库测试任务 | 在测试角色上申请、连接、撤销，再确认旧账号不能新建连接（6.4–6.5） |
+| 配置更新 | 应用部署任务 | 更新测试值后，文件和服务实际使用的配置都改变（9.4） |
+| 审计 | 独立监控身份和日志平台 | `vault audit list -format=json` 成功且设备列表非空，测试请求在预期接收端有对应响应（13.2） |
+| 恢复 | 隔离的灾备演练环境 | 从快照还原后能读取备份时的标记值（15.5） |
 
-- **不要跳过恢复演练**：没恢复过的备份等于没有备份。
-- **不要把 root token 存在运维的 `.bashrc` / 环境变量里**。
-- **不要用 `VAULT_SKIP_VERIFY=true` 绕过 TLS 问题**（它把中间人攻击变成可能）。
-- **不要给应用 `transit/decrypt` 之外的权限**——权限应该是"刚好够用"。
-- **不要忘记 `deny` 危险路径**：`app/destroy/*`、`sys/audit/*`、`sys/leases/revoke-prefix/*`。
-- **不要忽略升级日志里的 deprecation 警告**：它们就是下一个大版本的 breaking change。
+## 回到最初的泄露工单
+
+现在再问一次：**谁在用这个账号？换密码会影响谁？泄露后怎样收回？** 你应该能拿出身份与策略清单、审计记录、租约编号以及换号后的连接验证结果。若其中一项仍只能靠猜，就把它写成下一次演练的验收条件。
+
+下一章把常用命令、路径和报错整理在一起，方便值班时按需查找。

@@ -4,13 +4,13 @@
 
 > 我想在**五分钟内**看到一个能用的 Vault：不用配 TLS、不用操心解封、不用申请服务器，只要能立刻验证"存一个值、读出来"这条链路是通的。
 
-这个需求对应的正是 `vault server -dev`。本章先把它跑起来，同时说清楚它**故意省略了哪些生产必需的东西**——不理解这一点，是初学者最常见的翻车原因。
+本章只做一次本机读写。`vault` 既能启动服务，也能作为客户端发送请求。准备两个 Bash 终端：**终端 A 跑服务，终端 B 发命令**。后面没有特别说明的命令，都在 B 中执行。
 
 ## 动手
 
 ### 2.1 安装
 
-推荐用官方发布的二进制包（版本最新、校验和可验证）。本教程使用 **Vault v2.1.1**。
+先安装 **Vault v2.1.1**。后续的 Agent、审计和数据库练习都假定 Vault 直接运行在本机。
 
 **macOS / Linux（手动下载，推荐用于指定版本）**
 
@@ -19,16 +19,12 @@
 VER=2.1.1
 curl -fsSLo vault.zip "https://releases.hashicorp.com/vault/${VER}/vault_${VER}_linux_amd64.zip"
 sha256sum vault.zip                 # macOS 用 shasum -a 256 vault.zip
-sudo apt-get install -y unzip       # 精简系统上可能没有 unzip（macOS 不需要）
-sudo unzip -o vault.zip -d /usr/local/bin
-vault --version
 ```
 
-**Docker（最干净，适合在服务器上试）**
+把结果和[官方校验和](https://releases.hashicorp.com/vault/2.1.1/vault_2.1.1_SHA256SUMS)中对应平台的那一行比对，一致后再安装：
 
 ```bash
-docker run --cap-add=IPC_LOCK -e 'VAULT_DEV_ROOT_TOKEN_ID=root' \
-  -p 8200:8200 hashicorp/vault:2.1.1 server -dev -dev-no-store-token
+sudo unzip -o vault.zip -d /usr/local/bin
 ```
 
 ### 2.2 确认版本
@@ -41,7 +37,9 @@ vault --version
 Vault v2.1.1 (d78bbbe2d2f3d289c1ec29d431071beb23668212), built 2026-09-15T21:21:56Z
 ```
 
-### 2.3 启动 dev 模式
+### 2.3 终端 A 启动服务，终端 B 确认状态
+
+在终端 A 执行，看到启动日志后保持进程运行：
 
 ```bash
 export VAULT_DEV_ROOT_TOKEN_ID=root
@@ -90,7 +88,7 @@ Development mode should NOT be used in production installations!
 > 进程一停就没了，不需要你抄下来保管。（真实部署里恰恰相反：`operator init` 给出的
 > unseal key 必须离线分开保管，第 14 章会讲。）
 
-**新开一个终端**（保持 Vault 前台运行），设置连接信息：
+切到**终端 B**。前两行分别告诉客户端“连哪台 Vault”和“用哪个身份”。换一个终端时需要重新设置，不必再启动服务：
 
 ```bash
 export VAULT_ADDR=http://127.0.0.1:8200
@@ -114,7 +112,9 @@ Cluster ID      371243ca-59e8-9629-7ff7-6a18c893f444
 HA Enabled      false
 ```
 
-### 2.4 冒烟测试
+### 2.4 写入一个值，再读回来
+
+`secret/` 是 dev 模式预先准备好的存储入口，称为**挂载点**。我们在它下面创建名为 `hello` 的记录，里面只有 `message` 一个字段。
 
 ```bash
 vault kv put -mount=secret hello message="hello vault"
@@ -143,7 +143,7 @@ message    hello vault
 > 上面这块把两条命令的回显合在一起展示了：`vault kv put` 打印的是 `Secret Path` + `Metadata` 两段，
 > `vault kv get` 会把这两段**再打印一遍**，然后才多出最后的 `Data` 段。你自己跑的时候看到重复的头部是正常的。
 
-看到 `version 1` 就说明你已经在用 KV v2 了（第 4 章的主角）。
+先看 `Data` 里的 `message`，它应该和写入的值相同。再看 `version`：首次写入是 1，重复执行 `put` 会产生新版本。最后留意 `Secret Path` 里的 `data/`，下一章就用它排查权限。
 
 ## 原理：dev 模式省掉了什么
 
@@ -158,7 +158,7 @@ message    hello vault
 | 不启用审计设备 | 合规环境必须有审计 |
 | 默认只监听 `127.0.0.1`，无 TLS | 生产必须 TLS（监听地址 + 证书） |
 
-`-dev-no-store-token` 的作用是：**不要把 dev 根 token 写进 `~/.vault-token`**。加上它以后，`vault` 命令只依赖 `VAULT_TOKEN` 环境变量，环境更干净，也便于在教程里反复重启。如果你不加这个参数，Vault 会把 token 存到本地 helper 文件（`~/.vault-token`），后续可能会出现"登录了但用的还是旧 token"的困惑。
+本章加了 `-dev-no-store-token`，所以启动时不会把 root token 写进本地的 `~/.vault-token`。它并不禁用已有的 token helper。CLI 会优先用 `VAULT_TOKEN`，未设置时才查本地保存的 token。
 
 dev 模式常用参数（`vault server -help` 实测可得）：
 
@@ -190,7 +190,14 @@ Vault CLI 的全部行为几乎都由环境变量决定，先记住这五个：
 - **重启 dev 实例会清空所有数据。** 这是 in-memory 存储的必然结果，不是 bug。想保留数据请直接跳到第 14 章的非 dev 配置。
 - **`VAULT_ADDR` 不设置时，CLI 默认去 `https://127.0.0.1:8200`**（注意是 https）。dev 模式是 http，所以不设 `VAULT_ADDR` 会得到 TLS 报错，这是新手最常见的第一个报错。
 - **别把 dev 的 `Unseal Key` 和 `Root Token` 抄进任何文档或聊天记录。** 教程里让你写 `root` 只是为了演练方便。
-- **Vault CLI 要求 flag 写在位置参数前面。** 例如 `vault login -field=token -method=userpass username=alice`；写成 `vault login -method=userpass username=alice -field=token` 会报 `Command flags must be provided before positional arguments`。
+- **Vault CLI 的选项写在位置参数前面。** 例如 `vault kv get -mount=secret hello`。把 `-mount=secret` 放在 `hello` 后面，CLI 会提示 `Command flags must be provided before positional arguments`。
 - **确认自己跑的是 2.1.x**：`vault --version`。若在 1.20 或更早，部分章节（Seal、PKI、Agent）的输出会与本教程不一致。
 
-下一章我们在这个环境里把"请求是怎么走的"看一遍。
+**只想用 Docker 试一次？** 可以用下面的命令替代终端 A 的启动命令，终端 B 仍需本机 CLI。两种启动方式选一种即可。容器中的 `127.0.0.1` 和文件路径都属于容器，做第 6、13 章之前请切回本机安装，或自行调整网络和卷挂载。
+
+```bash
+docker run --rm --cap-add=IPC_LOCK -e 'VAULT_DEV_ROOT_TOKEN_ID=root' \
+  -p 127.0.0.1:8200:8200 hashicorp/vault:2.1.1 server -dev -dev-no-store-token -dev-listen-address=0.0.0.0:8200
+```
+
+保留正在运行的实例和刚写入的 `secret/hello`。下一章就用这条记录练习：如果读不到，怎样判断问题出在服务、身份还是路径？

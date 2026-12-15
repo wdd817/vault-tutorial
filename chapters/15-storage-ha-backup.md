@@ -8,13 +8,15 @@
 > 2. 一台机器挂了怎么办？能多节点吗？
 > 3. **删错了/存坏了，怎么恢复？**
 
-本章把存储后端、集成存储（Raft）与 HA、以及备份恢复的完整链路讲清楚。
+第 14 章已经证明 `file` 存储能经受进程重启，但单机磁盘损坏或误删数据是另外两件事。**高可用（HA）应对节点故障，快照用来回到过去的状态**。误删也会被复制到其他节点，不能把副本当备份。
+
+本地实验按 **15.2 → 15.4 → 15.5** 做一次单节点恢复。15.3 是多机部署示意，15.6 是使用 `file` 时的替代方案，都不用接在本地实验中执行。
 
 ## 动手
 
 ### 15.1 存储后端怎么选
 
-Vault 自己不实现"分布式数据库"，它把**加密后的密文**交给存储后端。选型原则只有一条：
+Vault 先加密业务数据，再交给存储后端。不同后端提供的复制和备份能力不同：
 
 > **优先选"集成存储（Integrated Storage / Raft）"**——它是 HashiCorp 官方主推、与 Vault 一起演进的方案，自带 HA、快照和集群管理。
 
@@ -27,46 +29,56 @@ Vault 自己不实现"分布式数据库"，它把**加密后的密文**交给�
 
 `file` 与本教程第 14 章用的一致，适合先把 Seal/Unseal 概念跑通。
 
-### 15.2 单节点 Raft 上手（最接近生产的形态）
+### 15.2 单节点 Raft：为快照实验准备独立实例
+
+在终端 A 停止上一章的服务，确认第 2 章的 dev 实例也已经停止。仍在练习目录操作，但**使用全新的空数据目录**，不要指向 `file` 的数据。把下面配置保存为 `raft-single.hcl`：
 
 ```hcl
 # raft-single.hcl
 ui = true
 
 storage "raft" {
-  path    = "/vault/data"        # 绝对路径！
+  path    = "./.lab/raft-data"
   node_id = "vault-1"
 }
 
 listener "tcp" {
-  address     = "0.0.0.0:8200"
+  address     = "127.0.0.1:8200"
   tls_disable = true               # 生产改 TLS
 }
 
 api_addr     = "http://127.0.0.1:8200"
-cluster_addr = "http://127.0.0.1:8201"
+cluster_addr = "https://127.0.0.1:8201"
 disable_mlock = true
 ```
 
-> 说明：这里的 `disable_mlock = true` 是为了**免 root 直接跑实验**。生产上应保留 mlock
-> （即去掉这一行或设为 `false`），并给 Vault 进程 `IPC_LOCK` 能力
-> （systemd 里加 `AmbientCapabilities=CAP_IPC_LOCK`）或 root——原因见第 14 章。
+Raft 使用内存映射文件，启用 `mlock` 可能把大量数据锁进物理内存。使用集成存储时通常显式设置 `disable_mlock = true`，并在主机上禁用交换分区或采取等效保护。生产还要把存储路径换成绝对路径，启用 TLS。
 
-启动、初始化、解封的流程与第 14 章完全相同：
+终端 A 先建目录，再启动服务：
 
 ```bash
-# raft 后端不会自动创建 path 目录（file 后端会），先建好并授权
-sudo mkdir -p /vault/data && sudo chown vault:vault /vault/data
-
+mkdir -p .lab/raft-data
 vault server -config=raft-single.hcl
-vault operator init -key-shares=3 -key-threshold=2
-vault operator unseal '<key1>'
-vault operator unseal '<key2>'
 ```
 
-查看 Raft 成员：
+终端 B 把地址从 `8300` 切回 `8200`。`vault status` 应显示 `Storage Type raft`、`Initialized false`。如果不符，停止后续操作，检查进程和数据目录。
 
 ```bash
+unset VAULT_TOKEN
+export VAULT_ADDR=http://127.0.0.1:8200
+vault status
+```
+
+和第 14 章一样，只对这个新集群初始化一次，分开保存**本次**解封份额和初始 root token：
+
+```bash
+vault operator init -key-shares=3 -key-threshold=2
+```
+
+逐条执行两次 `vault operator unseal`，按提示输入两份不同的新份额。再单独执行 `read -rs VAULT_TOKEN`，粘贴新 root token 并回车。等节点完成选举后查看成员：
+
+```bash
+export VAULT_TOKEN
 vault operator raft list-peers
 ```
 
@@ -76,11 +88,11 @@ Node       Address           State     Voter
 vault-1    127.0.0.1:8201    leader    true
 ```
 
-### 15.3 三节点 HA 集群
+### 15.3 部署示意：从单节点到三节点 HA
 
 HA 的形态是"**一个 active + 多个 standby**"：所有节点都能接收请求，只有 active 会写存储；standby 会自动转发或重定向。
 
-三个节点各自的配置片段（关键是 `node_id` 与地址不同）：
+三个节点各有独立的数据目录、`node_id` 和可互访的地址。**只初始化第一个节点**，其余节点加入同一集群，不要分别执行 `operator init`。以第二个节点为例，下面只展示和入群有关的配置片段：
 
 ```hcl
 # vault-2.hcl
@@ -100,7 +112,7 @@ api_addr     = "https://vault-2.internal:8200"
 cluster_addr = "https://vault-2.internal:8201"
 ```
 
-也可以先启动再手动加入：
+也可以不配置 `retry_join`，启动新节点后让 CLI 指向**待加入的节点**，把已有 leader 的地址作为参数：
 
 ```bash
 vault operator raft join https://vault-1.internal:8200
@@ -114,13 +126,28 @@ vault operator raft join https://vault-1.internal:8200
 
 ### 15.4 备份：Raft 快照
 
+回到 15.2 的本机单节点。在终端 B 写入一个容易识别的测试值，然后保存快照。用同一个变量保存文件名，后面检查和恢复都用它。
+
 ```bash
-vault operator raft snapshot save backup-$(date +%Y%m%d-%H%M).snap
+umask 077
+vault secrets enable -path=drill kv-v2
+vault kv put -mount=drill orders marker=before
+SNAP="backup-$(date +%Y%m%d-%H%M%S).snap"
+vault operator raft snapshot save "$SNAP"
+vault operator raft snapshot inspect "$SNAP"
 ```
 
-实测：这条命令**成功时没有任何输出**（退出码 0），用 `ls -l *.snap` 确认文件已生成。
+`save` 成功时通常没有输出。`inspect` 在本地读取快照，能看到大小、索引和记录统计，但不能证明恢复后能读到业务值。先对照下面的输出，再做 15.5 的验证：
 
-**这条命令只能在 Raft 存储（或企业版的 DR 复制）上使用**。在 `file` 存储上执行会得到 404（实测）：
+```text
+ ID           bolt-snapshot
+ Size         14846
+ Index        45
+ Term         3
+ Version      1
+```
+
+**`snapshot save` 需要 Raft 存储**。在 `file` 存储上执行会得到 404：
 
 ```text
 Error taking the snapshot: Error making API request.
@@ -140,57 +167,45 @@ No raft cluster configuration found
 
 （如果 Vault 处于**加封**状态，这两个命令都会先返回 `Code: 503 ... Vault is sealed`——所以看到 503 请先解封，再判断是不是存储类型的问题。）
 
-顺手可以查集群的版本历史（版本追踪 1.9.0 引入，该命令本身要求服务端 ≥ 1.10.0）：
-
-```bash
-vault version-history
-```
-
-```text
-Version  Installation Time     Build Date
--------  -----------------     ----------
-2.1.1    2026-09-23T12:30:13Z  2026-09-15T21:21:56Z
-```
-
-检查快照内容（不恢复就能看）：
-
-```bash
-vault operator raft snapshot inspect backup-20260923-2030.snap
-```
-
-```text
- ID           bolt-snapshot
- Size         14846
- Index        45
- Term         3
- Version      1
-```
-
-（节选：真实输出后面还有一张 `Key Name / Count / Size` 明细表，逐项列出 `sys/policy`、`core/keyring`、`core/mounts` 等条目。）
-
 备份策略建议：
 
 | 项 | 建议 |
 | --- | --- |
 | 频率 | 至少每天一次；密钥变更频繁的环境可以每小时 |
 | 保留 | 快照包含**所有**密钥密文，按最敏感数据对待；离线/异地保存 |
-| 权限 | 能读快照 ≈ 能读全部数据（虽然还是密文，但结合 unseal key 就能解密） |
+| 权限 | 限制读取快照的身份，不让同一身份同时取得解封材料 |
 | 自动化 | 由具备 `sys/storage/raft/snapshot` 读权限的**专用身份**执行 |
 | 演练 | **定期做一次真实恢复**，否则备份等于没有 |
 
-### 15.5 恢复：把快照装回去
+### 15.5 恢复：用前后两个值证明快照生效
+
+先在快照之后改一次值。对比地址、集群 ID 和节点名，确认当前目标就是 15.2 的一次性单节点：
 
 ```bash
-vault operator raft snapshot restore backup-20260923-2030.snap
+vault kv put -mount=drill orders marker=after
+vault kv get -mount=drill -field=marker orders   # after
+echo "$VAULT_ADDR"
+vault status
+vault operator raft list-peers
 ```
 
-实测：同样**成功时没有任何输出**（退出码 0）。
+> **警告**：`restore` 会把整个集群的存储状态替换成快照中的状态，包括策略、token 和其他业务数据，不是只恢复 `orders`。只在本次隔离的演练实例上执行。单条 KV 写错时优先用第 4 章的版本回滚。
 
-要点与踩坑：
+```bash
+vault operator raft snapshot restore "$SNAP"
+```
 
-- **restore 会覆盖当前集群的全部状态**（包括现有 token、策略、密钥）。这是"回到过去"，不是"合并"；
-- 恢复后**旧集群的成员信息会一并回来**。跨集群恢复（例如灾备到新环境）会先撞上 keyring 校验，需要人工确认；
-- **keyring 不同的快照不能直接恢复**：`vault operator raft snapshot restore` 会被服务端直接拒绝。实测输出：
+等实例恢复服务，再查状态。如果已加封，按第 14 章的方法使用快照所对应的份额解封。确认节点可用后，读取标记：
+
+```bash
+vault status
+vault operator raft list-peers
+vault kv get -mount=drill -field=marker orders   # before
+```
+
+从 `after` 回到 `before`，才说明本次恢复确实读到了备份时的状态。记录耗时和快照时间，两者分别帮助你评估恢复需要多久、最多可能损失多少次变更。
+
+**跨集群恢复另作演练。** 当快照和目标集群的解封材料不匹配时，常规恢复可能返回：
 
 ```text
 Error installing the snapshot: Error making API request.
@@ -201,14 +216,11 @@ Code: 400. Errors:
 * could not verify hash file, possibly the snapshot is using a different set of unseal keys; use the snapshot-force API to bypass this check
 ```
 
-- **CLI 没有 `-force` 这类参数**：`vault operator raft snapshot restore` 的 flag 表里没有它，`vault operator raft snapshot-force` 也不是子命令——要绕过上面的校验，只能走 API `POST /v1/sys/storage/raft/snapshot-force`，别照着敲一个不存在的 flag；
-- 实测旁证：这次失败的跨 keyring 恢复之后，目标集群**自己的 root token 也变成了 `403 invalid token`**；
-- **同一集群、同一 keyring 的快照恢复后，节点通常仍是解封状态**（实测 `Sealed false`、root token 仍可用、数据立刻可读；三节点集群同样是 `Sealed false` / `HA Mode active`）；只有 keyring 不同的快照（用上面那个 force API 强行装进去）才需要（重新）解封；
-- **restore 需要强权限**，不要给普通运维身份。
+先核对快照来源、解封份额或自动解封服务、恢复后的身份和网络隔离。2.1.1 的 `vault operator raft snapshot restore -help` 列出了 `-force`，它只能跳过一致性检查，不能替代原集群的解封材料。不要把它当作遇到报错时的默认重试方式。
 
 ### 15.6 file 存储的备份方式
 
-`file` 后端没有快照 API，只能靠**文件系统级备份**：
+第 14 章的 `file` 后端没有 Raft 快照 API，需要做**文件系统级备份**。下面假设由 systemd 托管且数据目录为 `/vault/data`，不是本章正在运行的 Raft 实例：
 
 ```bash
 # 停服（或至少暂停写入）后打包数据目录
@@ -225,24 +237,9 @@ sudo systemctl start vault
 
 这三样缺一不可，而且**不要放在同一台机器上**。
 
-### 15.7 集群升级与回滚（概念）
+### 15.7 把恢复演练用在升级前
 
-```text
-升级顺序（Raft）：
-  ① 备份快照（务必）
-  ② 逐个节点升级（先 standby，再 active），每次升级后确认节点重新加入并解封
-  ③ 升级完成后验证：auth list / secrets list / 关键密钥可读
-回滚：
-  Raft 不支持"降级二进制"。要回退只能恢复到升级前的快照。
-  → 所以升级前的那次备份是唯一的退路。
-```
-
-版本侧的注意点（与本教程的版本校准相关）：
-
-- **1.21 → 2.x 的升级路径**：官方要求逐大版本升级（1.20 → 1.21 → 2.0 → 2.1），不要跳版本；
-- 升级前用 `vault version-history`（版本追踪 1.9.0 引入，该命令本身要求服务端 ≥ 1.10.0）确认集群的版本历史；
-- 升级到 2.x 后，`vault secrets list` 里可能多出 `agent-registry/` 挂载；`default-ceiling` 是从服务端 **2.0.1** 起才内置的策略，升级到 2.0.0 时不应把它列为验收项；
-- 不要依赖"跨大版本还能原样跑"——先在预发环境把本教程第 4-13 章的验证脚本跑一遍。
+升级前用 `vault version-history` 记录版本历史，留好与升级前版本配套的快照、配置和解封方案。不能假设换回旧二进制就能读取升级后的存储。先在隔离环境演练恢复，明确哪些升级后的写入会丢失，再按第 16 章安排变更。
 
 ## 原理：存储后端与 HA 的边界
 
@@ -259,9 +256,8 @@ sudo systemctl start vault
                                         └──────────────────┘
 ```
 
-- Vault **只把密文**交给存储：**存储后端被攻破 ≠ 数据泄露**，攻击者还需要 unseal key；
-- 因此**备份快照的安全等级 ≈ 密文等级**，"快照 + unseal key"才是完整的数据；
-- HA 解决的是**可用性**，不是**数据安全性**；安全性靠 Seal/Unseal 与 TLS。
+- **存储**负责保留加密后的业务数据。恢复时还需要原来的解封材料，或能够访问相应的自动解封服务。
+- **HA** 让集群在少数节点失效时继续提供服务；**备份**让你在误删或存储损坏后找回以前的状态。
 
 ## 踩坑与检查清单
 

@@ -8,31 +8,33 @@
 > - 解封所需的"钥匙"要**分开保管**，一个人凑不齐；
 > - 数据在磁盘上必须是**静态加密**的，拿到硬盘也没用。
 
-这一章用一个**非 dev** 的 Vault 把 Seal/Unseal 的完整生命周期走一遍。所有命令与输出均实测于 Vault 2.1.1。
+这一章不再用 dev 实例。我们在 `127.0.0.1:8300` 启动一个独立的单机 Vault，亲手验证两件事：**重启后数据还在，解封前却读不到它**。旧实例的挂载、token 和解封密钥都不通用。
 
 ## 动手
 
-### 14.1 写一份最小生产式配置
+### 14.1 终端 A：启动一个使用文件存储的实例
+
+在终端 A 进入练习目录，执行 `mkdir -p .lab/prod-data`，确认这是新的空目录。把下面的配置保存为 `.lab/prod.hcl`。这里为本机实验关闭了 TLS，不能直接用于生产。
 
 ```hcl
-# prod.hcl
+# .lab/prod.hcl
 ui = true
 
 storage "file" {
-  path = "/opt/vault/data"
+  path = "./.lab/prod-data"
 }
 
 listener "tcp" {
   address     = "127.0.0.1:8300"
-  tls_disable = true          # 生产必须改成 TLS，见 14.6
+  tls_disable = true          # 仅限本机实验
 }
 
 disable_mlock = true
 ```
 
-> ⚠️ **实测踩坑（非常重要）**：`storage "file" { path = "./prod-data" }` 这种**相对路径是相对于 vault 进程的工作目录**，而**不是相对于配置文件所在目录**。我用 `-config=.lab/prod.hcl` 启动时，数据落到了工作目录下的 `./prod-data`，导致"删掉配置文件旁边的目录后，服务仍然显示已初始化"。**生产上路径一律写绝对路径。**
+`storage.path` 相对于进程启动目录解析，不是相对于配置文件。两次启动都在 `.lab/` 的上一级执行，生产环境改用绝对路径。
 
-启动（把 `VAULT_ADDR` 指向新实例）：
+在 A 中启动，保持前台运行：
 
 ```bash
 vault server -config=.lab/prod.hcl
@@ -46,9 +48,12 @@ vault server -config=.lab/prod.hcl
                  Version: Vault v2.1.1, built 2026-09-15T21:21:56Z
 ```
 
-### 14.2 第一次状态检查：已启动，但未初始化且已加封
+### 14.2 终端 B：区分初始化和解封
+
+清掉 dev 环境的 token，把 CLI 切到新端口。`Initialized` 回答“这份存储是否已经初始化”，`Sealed` 回答“这个进程现在能否解密数据”。
 
 ```bash
+unset VAULT_TOKEN
 export VAULT_ADDR=http://127.0.0.1:8300
 vault status
 ```
@@ -73,6 +78,8 @@ HA Enabled         false
 
 ### 14.3 初始化：把钥匙切开
 
+**只有在 `Initialized=false` 且确认是新的练习实例时，才执行一次 `init`。** 记下本次实验的三份解封材料和初始 root token，重启后仍要用它们。下面的截断示例不能代替实际输出。
+
 ```bash
 vault operator init -key-shares=3 -key-threshold=2 -format=json
 ```
@@ -91,30 +98,23 @@ vault operator init -key-shares=3 -key-threshold=2 -format=json
 }
 ```
 
-实测输出（脱敏）：
+这两类输出不能互换：
 
-```text
-unseal key count = 3
-keys sample     = OAALPPDN2U... / EgqmlmC1ic... / sGOhNYlv7N...
-root token len  = 28
-```
-
-这一步发生了什么：
-
-1. Vault 生成**根密钥（root key）**，用它加密"加密密钥"，所有数据在磁盘上都是密文；
-2. 根密钥被 Shamir 算法切成 **3 份**，**任意 2 份**可以还原（2-of-3 阈值方案）；
-3. 同时签发一个 **root token**——这是唯一一个"能创建一切"的身份。
+- `unseal_keys_b64` 是三份解封材料，任意两份不同的份额就能解封。`unseal_keys_hex` 只是同一组份额的另一种编码。
+- `root_token` 是解封后调用管理 API 的初始身份。它不是加密数据的根密钥，也不能代替解封份额。
 
 **把这两样东西当作最高机密处理**：
 
 - unseal key 分给不同的人/不同的保管库（例如 1 份给运维负责人、1 份进公司保险柜、1 份离线加密存）；
-- root token **用完立刻撤销**（`vault token revoke <root>`），需要时用 `vault operator generate-root` 按需生成；
+- 初始 root token 在建立并验证替代管理身份后撤销，需要时用 `vault operator generate-root` 按需生成；本机实验先留到验证结束；
 - `-format=json` 的输出**不要**留在磁盘上；生产上可以用 `-pgp-keys` 让每份 key 只对特定人可见。
 
-### 14.4 加封状态下什么都不能做
+### 14.4 有 root token，为什么仍然不能读写？
+
+在 B 单独执行 `read -rs VAULT_TOKEN`，粘贴本次初始化的 `root_token` 并回车。再执行：
 
 ```bash
-export VAULT_TOKEN='<root token>'
+export VAULT_TOKEN
 vault kv put -mount=secret hello value=world
 ```
 
@@ -125,12 +125,14 @@ Code: 503. Errors:
 * Vault is sealed
 ```
 
-**503 + "Vault is sealed"** 是加封状态的标准症状。看到它就别查权限了，去解封。
+`503` 和 `Vault is sealed` 表示请求还没走到业务读写。状态查询和解封操作仍可用。这里用 `secret/` 只是为了触发请求，非 dev 实例并没有预先挂载它；14.6 会新建 `biz/`。
 
-### 14.5 解封：逐把钥匙插进去
+### 14.5 解封：依次提交两份不同的材料
+
+在 B 中执行以下命令，按提示输入第一份 `unseal_keys_b64`，不要把秘密写进命令行历史：
 
 ```bash
-vault operator unseal OAALPPDN2U...
+vault operator unseal
 ```
 
 ```text
@@ -149,8 +151,10 @@ Storage Type       file
 HA Enabled         false
 ```
 
+进度为 `1/2`，还差一份。再次执行同一条命令，输入另一份：
+
 ```bash
-vault operator unseal EgqmlmC1ic...
+vault operator unseal
 ```
 
 ```text
@@ -191,10 +195,9 @@ Key            Value
 db_password    prod-secret-42
 ```
 
-现在**直接杀掉进程**（模拟宕机/重启）：
+回到 A，按 `Ctrl+C` 停止刚启动的 Vault。再到 B 确认服务已经停止：
 
 ```bash
-kill -9 '<vault 进程 id>'
 vault status
 ```
 
@@ -202,10 +205,9 @@ vault status
 Error checking seal status: ... dial tcp 127.0.0.1:8300: connect: connection refused ...
 ```
 
-重新启动同一个配置：
+在 A 重新执行 `vault server -config=.lab/prod.hcl`，不要换工作目录。等监听就绪后，在 B 查询：
 
 ```bash
-vault server -config=.lab/prod.hcl
 vault status
 ```
 
@@ -219,11 +221,11 @@ Unseal Nonce       n/a
 Storage Type       file
 ```
 
-再插两把钥匙（这次用第 2、3 把）：
+`Initialized=true` 表明无需再执行 `init`。在 B 中按提示提交任意两份不同的原始份额：
 
 ```bash
-vault operator unseal EgqmlmC1ic...
-vault operator unseal sGOhNYlv7N...
+vault operator unseal
+vault operator unseal
 vault status
 ```
 
@@ -234,7 +236,6 @@ Sealed          false
 **关键验证：数据还在。**
 
 ```bash
-export VAULT_TOKEN='<root token>'
 vault kv get -mount=biz orders
 ```
 
@@ -287,11 +288,11 @@ vault operator seal
 Success! Vault is sealed.
 ```
 
-加封常用于维护窗口（例如升级前）。注意：**加封后所有 API 请求都会失败**（`Code: 503 … Vault is sealed`），但 token 本身**不会**被撤销；重新解封后原有 token（包括 seal 前创建的子 token）立即恢复可用。要真正作废 token 请用 `vault token revoke`。
+现在 `vault status` 仍然能返回状态，但读写业务数据会得到 `503`。加封没有撤销 token；再次解封后，未过期、未撤销的 token 仍可使用。**如果要做 14.9，请先按 14.5 重新解封。**
 
 ### 14.8 自动解封（Auto-unseal）
 
-每次都靠人去插钥匙在生产上不现实。Vault 支持**自动解封**：把根密钥交给外部可信系统保管。
+以下是另一种部署方案，不是让你直接修改本章已初始化的实例。自动解封使用外部可信系统保护解封所需的密钥，已有部署切换方式需要单独规划迁移。
 
 ```hcl
 # AWS KMS 自动解封（示意）
@@ -301,7 +302,7 @@ seal "awskms" {
 }
 ```
 
-支持的 seal 类型包括各家云 KMS（AWS/GCP/Azure/阿里云等）、**PKCS#11 HSM**，以及 **Transit 自动解封**（用另一个 Vault 集群来保护本集群的根密钥）。
+除了云 KMS，还可以用另一个 Vault 集群的 Transit 引擎保护本集群的根密钥。两边不能互相依赖，否则一起重启时谁也无法解封。使用 PKCS#11 HSM 则需要相应的企业版支持。
 
 ```hcl
 # Transit 自动解封（用"上游 Vault"当保险柜）
@@ -318,31 +319,30 @@ seal "transit" {
 
 - `vault status` 里 `Seal Type` 会显示对应的类型（如 `awskms`）；
 - **不再有 unseal key**，取而代之的是 `recovery keys`（用于 `generate-root` 等恢复操作）；
-- 服务重启后**自动解封，无需人工**——这通常是在 K8s 里跑 Vault 的前提。
+- 服务重启时需要能访问对应的 KMS 或上游 Vault；恢复密钥不能代替不可用的解封服务。
 
 ### 14.9 重新切分钥匙（rekey）
 
-人员变动后应该重新分钥匙：
+这项演练会更换解封份额，只在确认可以妥善保管新份额时进行。仍用本章的 Shamir 实例，先确认 `Sealed=false`，再把 2-of-3 换成 3-of-5：
 
 ```bash
 # 启动一次 rekey（需要达到当前阈值数量的现有 key）
 vault operator rekey -init -key-shares=5 -key-threshold=3
-
-# 回显里会给出 Nonce，后续每次提交 key 都必须带上它
-NONCE=29877c57-ea3a-bb64-8b43-8952633945f6
-
-# 按提示依次提交现有 key（达到当前阈值后 Vault 会输出新的 key 份额）
-vault operator rekey -nonce="$NONCE" '<当前 key 1>'
-vault operator rekey -nonce="$NONCE" '<当前 key 2>'
-
-# 可选：找回本次新生成、已用 PGP 加密备份的 key（谨慎使用）
-vault operator rekey -backup-retrieve
-vault operator rekey -backup-delete
 ```
+
+从回显中取本次 `Nonce`，不要复用别人的示例。随后两次按提示输入不同的旧份额：
+
+```bash
+NONCE='<本次返回的 Nonce>'
+vault operator rekey -nonce="$NONCE"
+vault operator rekey -nonce="$NONCE"
+```
+
+达到原阈值后，立即分开保管返回的五份新材料。下次解封要用其中三份，旧份额不再适用于当前实例。
 
 > `-nonce` 不能省：只写 `vault operator rekey '<key>'` 会直接报 `Missing nonce value: specify it via the -nonce flag`（退出码 1）。
 >
-> `-backup` 必须与 `-pgp-keys` 同用（PGP 公钥个数要等于 `-key-shares`，不等会报 `incorrect number of PGP keys for rekey`）：它备份的是**本次新生成**的 PGP 加密 key，用于输出丢失后找回，**不是**旧 key、不能用于回滚。没有备份时 `-backup-retrieve` 报 `Code: 400 ... no backed-up keys found`；`-backup-delete` 回显 `Success! Delete stored keys (if they existed)`。使用后应当立刻 `-backup-delete`。
+> `-backup` 需与 `-pgp-keys` 同用，每份新材料对应一把公钥。备份的是**新生成的加密份额**，不能用来回滚。启用备份后可用 `-backup-retrieve` 取回，确认妥善分发后再用 `-backup-delete` 清除。
 
 ## 原理：为什么 Vault 必须"上锁启动"
 
@@ -363,7 +363,7 @@ vault operator rekey -backup-delete
 ## 踩坑与检查清单
 
 - **`storage.path` 的相对路径基于进程工作目录**（实测踩坑），生产写绝对路径。
-- **`disable_mlock` 生产上要保留 mlock（即保持默认的 `false`）**：Linux 下保留 mlock 可以避免密钥被换页到磁盘，此时需要 `IPC_LOCK` 能力（systemd 里加 `AmbientCapabilities=CAP_IPC_LOCK`）或 root；容器里用 `--cap-add=IPC_LOCK`。（本章的 lab 配置为了免 root 直接跑，那里写的是 `true`。）
+- **内存保护要结合存储后端。** 本机练习用 `disable_mlock=true`。生产使用 `file` 时可配置 `mlock` 和 `IPC_LOCK` 防止敏感内存换出；集成存储 Raft 的取舍见 15.2。
 - **生产必须开 TLS**：`tls_cert_file` / `tls_key_file`，并配 `api_addr`、`cluster_addr`（日志里会有 `no api_addr value specified` 的警告）。
 - **unseal key 与 root token 分开保管**，且**不要**把 `-format=json` 的 init 输出留在同一台机器上。
 - **root token 用完即撤**：日常运维用受限身份；需要时 `vault operator generate-root`。
@@ -371,4 +371,4 @@ vault operator rekey -backup-delete
 - **自动解封把信任转移给了 KMS**：KMS 权限、网络、密钥轮换同样要纳入安全评审。
 - **定期演练**：真的重启一次、真的解封一次，确认流程和保管方式都还可用（第 16 章有演练清单）。
 
-下一章把存储、HA 和备份补完。
+我们已验证重启不会丢数据，但这台机器的磁盘如果坏了怎么办？下一章启动另一套 Raft 实例，区分节点容错和快照恢复。

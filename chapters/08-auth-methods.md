@@ -4,22 +4,20 @@
 
 > 现在 Vault 里存着密钥、也有策略，但"谁能登录"这件事还停在手工阶段：
 >
-> - 开发同学要能用自己的账号登录，走公司统一身份（LDAP/OIDC），**离职即失效**；
-> - CI 流水线**不能有人值守的密码**，要能自动拿到一个 20 分钟就过期的 token；
+> - 开发同学用公司账号登录，离职后不能再登录，已签发的 token 也要能收回；
+> - CI 流水线不能借用个人密码，要能自动拿到初始有效期为 20 分钟的 token；
 > - K8s 里的 Pod 要能凭"我就是这个 ServiceAccount"拿到凭据，**不放任何长期密钥**；
 > - 云上/第三方的 workload 要能用它已经持有的 JWT 换成 Vault token。
 
-`auth` 路径下挂载的每一种认证方法，都是"把某种已有身份翻译成 Vault token"的适配器。
+每种认证方法都回答同一个问题：**拿什么证明身份，换到带哪些策略的 token？** 本地先做 8.1 的 userpass 和 8.2 的 AppRole。LDAP、OIDC、Kubernetes 和 JWT 是按现有平台选择的替代方案，不是必须依次执行的步骤。
 
 ## 动手
 
 ### 8.1 人：userpass（练手用）与 LDAP/OIDC（生产用）
 
-**userpass** 用来理解机制最合适——它就是"用户名 + 密码 → token"：
+**userpass** 的流程是“用户名 + 密码 → token”。第 5 章已经启用了 `userpass/` 并创建了 Alice。先确认账号还在，不要重复启用或覆盖她的策略：
 
 ```bash
-vault auth enable userpass
-vault write auth/userpass/users/alice password=alice-pw policies=app-read
 vault list auth/userpass/users
 ```
 
@@ -29,11 +27,11 @@ Keys
 alice
 ```
 
-登录并查看身份：
+如果没有这个挂载或账号，先补做 5.1–5.2。现在用 Alice 登录，查看她自己的身份：
 
 ```bash
-TOKEN=$(vault login -field=token -method=userpass username=alice password=alice-pw)
-vault token lookup "$TOKEN"
+ALICE_TOKEN=$(vault login -no-store -field=token -method=userpass username=alice password=alice-pw)
+VAULT_TOKEN="$ALICE_TOKEN" vault token lookup
 ```
 
 ```text
@@ -43,15 +41,13 @@ policies            [app-read default]
 ttl                 767h59m59s
 ```
 
-> （节选：`vault token lookup` 的完整输出还有 `accessor`、`creation_ttl`、`entity_id`、`expire_time`、`renewable`、`type` 等字段。）
+`path` 说明这次是通过 userpass 登录的。上面节选的是只做完 5.2 时的结果；如果做了 5.6，`policies` 里还会有 `ci-template`。
 
-> **Vault CLI 的通用坑**：`-field=token` 是 flag，**必须写在位置参数 `username=...` 前面**——这是 Vault CLI（Go flag 解析）自身的规则，与操作系统、shell 无关。写成 `vault login -method=userpass username=alice password=alice-pw -field=token` 时，CLI 只打印一句**警告**：
-> ```text
-> Command flags must be provided before positional arguments. The following arguments will not be parsed as flags: [-field=token]
-> ```
-> 注意它**不是报错**：这条命令照常登录成功（exit 0），被忽略的 `-field=token` 让输出变回**整张** token 表（`token` / `token_accessor` / `token_duration` / `token_policies` / `token_meta_username` …），并且 token 已经写进本地 token helper。**失败的不是这条命令，而是你的脚本**——`TOKEN=$(vault login ... -field=token)` 拿到的是"一整张表"而不是纯 token，后面 `vault token lookup "$TOKEN"` 之类的用法必然出错。flag 写在前面时 `-field=token` 才真正生效，只输出裸 token 一行。
+> **登录成功，下一条命令却报 token 无效？** 检查 `-field=token` 有没有放在 `username=...` 前面。放在后面时，CLI 可能只给警告，登录仍成功，但变量接到的是整张表而不是 token。
 
-**生产上不建议用 userpass**：它自带密码库，意味着你要在 Vault 里再维护一套密码和轮换流程。正确做法是接公司已有身份：
+#### 可选：接入公司的 LDAP 或 OIDC
+
+userpass 需要在 Vault 里另管一套账号。公司已有目录或统一登录平台时，可以选下面一种方式，复用现有身份。**先把地址和占位符替换为自己的配置**，不要把示例租户当作可信身份源。
 
 ```bash
 # LDAP（Active Directory / OpenLDAP）
@@ -86,18 +82,18 @@ vault write auth/oidc/role/developer \
 
 > **注意**：`vault write auth/ldap/config` **不校验连通性**——上面那个占位地址 `ldaps://ldap.example.internal` 照样会返回 `Success!`，真正的错误要等到 `vault login -method=ldap` 时才暴露。同理，`auth/oidc/config` 里的 `https://example.okta.com` 只是占位地址，必须换成你自己的 IdP（见 8.4 的说明）。
 
-OIDC 登录的流程：浏览器打开 `vault login -method=oidc` → 跳转 IdP → 回调换取 Vault token。**证书/组映射都在 IdP 侧维护，离职即失效**，这才满足需求。
+执行 `vault login -method=oidc` 后，浏览器跳转到身份提供方（IdP），认证成功后通过回调换取 Vault token。**禁止再次登录和撤销已有 token 是两件事**：离职时在 IdP 停用账号，还要按第 7 章的办法处理已签发的 token，不能假定它们立即失效。
 
-### 8.2 机器（一）：AppRole —— 为自动化而生
+### 8.2 机器（一）：AppRole —— 让 CI 用一次性凭证登录
 
-AppRole 的核心思路：**把"身份"拆成两个可以分开投递的部分**。
+上一节，Alice 用自己的账号登录。现在 CI 任务也要读 `app/demo`。我们给执行任务的 **Runner** 建一个独立的角色，让它通过 AppRole 认证，用两个值换取 Vault token：
 
-| 凭证 | 性质 | 分发方式 |
-| --- | --- | --- |
-| `role_id` | 半公开，类似用户名 | 可以放配置、镜像、环境变量 |
-| `secret_id` | 真正的秘密 | 通过安全通道一次性投递（CI secret store / response wrapping / 文件） |
+- `role_id` 标识角色，类似用户名，可以预先写进 Runner 的配置。
+- `secret_id` 是登录用的秘密。本例为每次任务单独签发一个，10 分钟内有效，只能登录一次。
 
-搭一个"CI 只读应用密钥"的角色：
+#### 先在本地跑通一次登录
+
+用管理员身份创建 `ci-runner` 角色。沿用第 4 章的 `app/` 挂载和第 5 章的 `app-read` 策略，Runner 就能读 `demo`，但读不了 `db/prod`：
 
 ```bash
 vault auth enable approle
@@ -108,139 +104,77 @@ vault write auth/approle/role/ci-runner \
   token_max_ttl=1h \
   secret_id_ttl=10m \
   secret_id_num_uses=1
-```
 
-```text
-Success! Data written to: auth/approle/role/ci-runner
-```
-
-```bash
-vault read auth/approle/role/ci-runner
-```
-
-```text
-Key                        Value
----                        -----
-alias_metadata             map[]
-bind_secret_id             true
-local_secret_ids           false
-secret_id_bound_cidrs      <nil>
-secret_id_num_uses         1          ← secret_id 只能用 1 次
-secret_id_ttl              10m        ← secret_id 10 分钟失效
-token_bound_cidrs          []
-token_explicit_max_ttl     0s
-token_max_ttl              1h
-token_no_default_policy    false
-token_num_uses             0
-token_period               0s
-token_policies             [app-read]
-token_ttl                  20m
-token_type                 default
-```
-
-拿凭证并登录：
-
-```bash
 RID=$(vault read -field=role_id auth/approle/role/ci-runner/role-id)
+```
+
+在同一个终端里模拟两步操作：管理员签发 `secret_id`，Runner 用它和 `role_id` 登录。
+
+```bash
 SID=$(vault write -f -field=secret_id auth/approle/role/ci-runner/secret-id)
 APP_TOKEN=$(vault write -field=token auth/approle/login role_id="$RID" secret_id="$SID")
 ```
 
-验证它确实只有该有的权限：
+`secret_id_num_uses=1` 限制的是**登录次数**。再用同一个 `SID` 登录会得到 `400: invalid role or secret ID`。而登录换来的 `APP_TOKEN` 可以多次使用，初始有效期为 20 分钟，续期后最长 1 小时：
 
 ```bash
-export VAULT_TOKEN=$APP_TOKEN
-vault token lookup
+VAULT_TOKEN="$APP_TOKEN" vault token lookup              # policies: [app-read default]
+VAULT_TOKEN="$APP_TOKEN" vault kv get -mount=app demo    # 成功
+VAULT_TOKEN="$APP_TOKEN" vault kv get -mount=app db/prod # 403 permission denied
 ```
 
-```text
-display_name        approle
-path                auth/approle/login
-policies            [app-read default]
-ttl                 19m59s
-type                service
-```
+#### 换到流水线：调度器怎么把 `secret_id` 交给 Runner？
 
-> （节选：`vault token lookup` 的完整输出还有 `accessor`、`creation_ttl`、`entity_id`、`expire_time`、`meta`、`renewable` 等字段。）`ttl` 是**剩余** TTL，紧随登录时也可能显示 `20m`（取决于登录与查看是否落在同一秒），两种都正常。
+在本地，签发和登录共用一个 `SID` 变量。到了流水线上，调度器负责申请凭证，Runner 在另一台机器上登录。怎样让 Runner 直接从 Vault 领取 `secret_id`，让调度器不必经手明文？
 
-```bash
-vault kv get -mount=app demo        # 允许 → 成功
-vault kv get -mount=app db/prod     # 越权 → exit 2, permission denied
-```
-
-> **前置条件**：这两条要在完成第 4/5 章的 `app/` 挂载与 `app-read` 策略之后再跑。在还没有 `app/` 挂载的环境里，两条命令会**同样**报 `Code: 403 … preflight capability check returned 403, please ensure client's policies grant access to path "app/"`，看不出"允许/越权"的差别。
-
-**`secret_id_num_uses=1` 的意义**（实测）：
-
-```bash
-vault write -field=token auth/approle/login role_id="$RID" secret_id="$SID"
-```
-
-```text
-Error writing data to auth/approle/login: Error making API request.
-URL: PUT http://127.0.0.1:8200/v1/auth/approle/login
-Code: 400. Errors:
-* invalid role or secret ID
-```
-
-凭证用过即焚。即使 CI 日志里泄漏了 `secret_id`，也只能用一次。
-
-**用 response wrapping 安全投递 secret_id**（第 9 章 Vault Agent 也会用到）：
+调度器在签发时加上 `-wrap-ttl=120s`。Vault 会暂存 `secret_id`，把一次性的领取凭证 `wrapping_token` 返回给调度器。这就是 **response wrapping**（响应包装）：
 
 ```bash
 vault write -wrap-ttl=120s -f auth/approle/role/ci-runner/secret-id
 ```
 
 ```text
-Key                              Value
----                              -----
 wrapping_token:                  hvs.CAESIIfTlQW...
 wrapping_accessor:               L31t9RfWjIKkh1tbtghfzx6W
 wrapping_token_ttl:              2m
-wrapping_token_creation_time:    2026-10-14 16:31:19.196393892 +0800 CST
-wrapping_token_creation_path:    auth/approle/role/ci-runner/secret-id
 wrapped_accessor:                5f44f7f5-16cf-d71d-b691-de5fb2c51d54
 ```
 
-收到 wrapping token 的一方执行 `vault unwrap` 才能拿到真正的 `secret_id`：
+同一次签发的结果，分两处用：
+
+- **交给 Runner**：通过安全通道把 `wrapping_token` 注入任务变量 `WRAP_TOKEN`，供 Runner 领取 `secret_id`。
+- **留给调度器**：按任务编号保存 `wrapped_accessor`，以便任务取消时撤销 `secret_id`。
+
+#### 任务启动：Runner 领取凭证并登录
+
+Runner 要在 2 分钟内拆封。和本地练习相比，只有 `SID` 的来源变了，登录命令完全一样。在本地模拟时，先执行 `read -rs WRAP_TOKEN`，粘贴刚拿到的 `wrapping_token` 并回车，再运行：
 
 ```bash
-vault unwrap '<wrapping_token>'
+SID=$(VAULT_TOKEN="$WRAP_TOKEN" vault unwrap -field=secret_id)
+APP_TOKEN=$(vault write -field=token auth/approle/login role_id="$RID" secret_id="$SID")
+VAULT_TOKEN="$APP_TOKEN" vault kv get -mount=app demo
 ```
 
-```text
-Key                   Value
----                   -----
-secret_id             b186b9c2-af0a-5f85-e887-f547bc478016
-secret_id_accessor    5f44f7f5-16cf-d71d-b691-de5fb2c51d54
-secret_id_num_uses    1
-secret_id_ttl         10m
-```
+`unwrap` 消耗的是 `wrapping_token`，登录才消耗 `secret_id`。后者的 10 分钟有效期从**签发时**算起，拆封不会重新计时。
 
-这条链路的意义：**投递通道上流动的是一次性、2 分钟过期的信封**，而不是长期密钥。
+#### 任务在登录前取消：调度器按 accessor 撤销凭证
 
-**按 accessor 撤销 secret_id**（正确路径，实测通过）：
+调度器不必知道 `secret_id` 的值。它保存的 `wrapped_accessor` 就是内层的 `secret_id_accessor`，而名字相近的 `wrapping_accessor` 指向外层的包装 token。
+
+要试这个分支，**重新执行一次带 `-wrap-ttl` 的签发命令，跳过登录**，用新返回的 `wrapped_accessor` 执行：
 
 ```bash
-vault write auth/approle/role/ci-runner/secret-id-accessor/destroy secret_id_accessor="$SID_ACC"
+vault write auth/approle/role/ci-runner/secret-id-accessor/destroy \
+  secret_id_accessor='<本次签发返回的 wrapped_accessor>'
 ```
 
-```text
-Success! Data written to: auth/approle/role/ci-runner/secret-id-accessor/destroy
-```
+撤销后，即使 Runner 已经拆封，也不能再用这个 `secret_id` 登录。如果 Runner **已经登录成功**，就要按第 7 章的方法撤销它拿到的 Vault token。
 
-> **实测踩坑**：`.../secret-id/accessor/<acc>/destroy` 是**错误路径**，`vault write -f auth/approle/role/ci-runner/secret-id/accessor/<acc>/destroy` 会返回：
-> ```text
-> Code: 404. Errors:
-> * 1 error occurred:
-> 	* unsupported path
-> ```
-> （不带 `-f`、也不带请求体时，CLI 会先在本地拒绝并报 `Must supply data or use -force`，根本到不了 API。）
-> 正确路径是 `secret-id-accessor/destroy`，accessor 放在请求体里。同理，lookup 用 `vault write .../secret-id-accessor/lookup secret_id_accessor=<acc>`（用 `read` 会得到 405）。
+AppRole 需要我们给每个任务投递登录凭证。如果 Runner 本来就跑在 Kubernetes 里，能不能直接用 Pod 已有的身份登录？
 
-### 8.3 机器（二）：Kubernetes —— Pod 不放任何密钥
+### 8.3 机器（二）：Kubernetes —— 复用 Pod 身份
 
-K8s 里每个 Pod 都自动持有一个 **ServiceAccount JWT**。Kubernetes 认证方法就是拿这个 JWT 去换 Vault token：
+如果 Pod 挂载了 **ServiceAccount JWT**，可以用它换 Vault token，省去单独投递 `secret_id`。下面假设 Vault 能访问集群 API，已准备好 CA 证书和有 TokenReview 权限的 reviewer，Pod 使用 `prod` 命名空间的 `webapp` 账号。
 
 ```bash
 vault auth enable kubernetes
@@ -288,12 +222,12 @@ token_ttl                                   20m
 token_type                                  default
 ```
 
-Pod 内的应用只需：
+核对角色里的账号名、命名空间和 `audience`。本例要求 `audience=vault`，请把面向 `vault` 的投射令牌挂到下面的路径。默认挂载的 API Server 令牌不一定符合这个条件：
 
 ```bash
 # 在 Pod 内
 vault write -field=token auth/kubernetes/login \
-  role=webapp jwt="$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)"
+  role=webapp jwt="$(cat /var/run/secrets/vault/token)"
 ```
 
 **实测踩坑**：配置 `auth/kubernetes/config` 时如果**不显式提供 CA**，Vault 会去读**它自己所在主机**的 `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt`，在 K8s 之外运行必然报错：
@@ -305,11 +239,11 @@ Code: 400. Errors:
 * open /var/run/secrets/kubernetes.io/serviceaccount/ca.crt: no such file or directory
 ```
 
-显式传 `kubernetes_ca_cert` 后就成功了。生产上通常配合 `disable_local_ca_jwt=true`、`token_reviewer_jwt` 用长期 reviewer token（或 Vault 1.21+/2.x 也支持用自身的 SA 方式），并给 reviewer 绑定 `system:auth-delegator` 权限。
+如果 Vault 在集群外，显式配置它能访问的 API 地址、CA 和 reviewer 凭证，并安排凭证轮换。Vault 在集群内时，也可以使用它自己的 ServiceAccount。无论选哪种方式，都要确认 reviewer 有执行 TokenReview 的权限。
 
 ### 8.4 机器（三）：JWT/OIDC —— 信任你已经信任的签发者
 
-任何能签发 JWT 的系统（GitHub Actions、GitLab CI、云厂商 workload identity、你的 API 网关）都可以直接作为身份来源：
+如果 CI 平台能给每个任务签发短期 JWT，也可以让 Vault 直接验证它。下例的签发者、受众和主体都需要换成自己平台上的实际值。除了检查“发给 Vault”，还要限制“发给哪个任务”：
 
 ```bash
 vault auth enable jwt
@@ -322,8 +256,10 @@ vault write auth/jwt/role/ci \
   role_type=jwt \
   user_claim=sub \
   bound_audiences="vault" \
+  bound_subject="orders-ci" \
   token_policies=app-read \
   token_ttl=15m
+vault read auth/jwt/role/ci
 ```
 
 ```text
@@ -334,7 +270,7 @@ token_ttl                  15m
 user_claim                 sub
 ```
 
-> （节选：`vault read auth/jwt/role/ci` 的完整输出还有 `alias_metadata`、`bound_claims`、`bound_subject`、`clock_skew_leeway`、`max_age`、`token_max_ttl`、`user_claim_json_pointer` 等字段。）
+上面是节选。再核对 `bound_subject` 是否为预期任务。平台注入 JWT 后，任务可用 `vault write -field=token auth/jwt/login role=ci jwt="$JWT"` 换取 Vault token。
 
 > **注意**：上面的 `https://example.okta.com` **不是随便编的域名**——它是 Okta 一个**真实可解析的演示租户**，Vault 会真的拉取到 discovery 文档并写入成功。照抄会把你的 Vault 指向第三方租户，务必换成你自己 IdP 的地址。
 
@@ -390,7 +326,7 @@ auth/<方法> ────┼── approle                  （自动化：role
 
 | 认证方法 | 身份来源 | 长期密钥 | 适用场景 |
 | --- | --- | --- | --- |
-| **AppRole** | role_id + secret_id | 有（secret_id 需保管/一次性投递） | CI、脚本、非云环境、无法拿到平台身份的系统 |
+| **AppRole** | role_id + secret_id | 需投递秘密，本例短期且一次性 | CI、脚本、无法拿到平台身份的系统 |
 | **Kubernetes** | ServiceAccount JWT | ❌ 无（K8s 自动注入并轮换） | 所有跑在 K8s 里的应用 |
 | **JWT/OIDC** | IdP / 平台签发的 JWT | ❌ 无 | GitHub/GitLab CI、云上 workload、有 IdP 的组织 |
 
@@ -405,6 +341,6 @@ auth/<方法> ────┼── approle                  （自动化：role
 - **LDAP 的 `userfilter` 决定了"谁算 Vault 用户"**，别忘了把 group 映射到策略，否则登录进来是个没有任何权限的空 token。
 - **OIDC 的 `allowed_redirect_uris` 必须与实际回调地址完全一致**，多一个斜杠都可能失败。
 - **记得开启审计**（第 13 章）：认证方法的每一次成功/失败登录都是安全事件，必须有记录。
-- **MFA 是企业版能力**（登录 MFA / Sentinel 等），OSS 侧通常靠 IdP 的 MFA 兜底。
+- **人的登录要考虑多因素认证（MFA）。** 接入统一身份平台时，确认 IdP 的 MFA 策略覆盖了登录 Vault 的应用。
 
-下一章把认证和数据读取合起来，让应用"完全不知道 Vault 的存在"。
+保留 8.2 创建的 `ci-runner` 角色，**不用保存已经消费的 `secret_id`**。下一章给 Agent 签发一份新的，让它替只会读本地文件的应用完成登录和取值。

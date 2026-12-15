@@ -1,6 +1,8 @@
 # 第 17 章 附录：速查表与延伸学习
 
-> **工具依赖**：本书第 7、11、12、16 章的命令用到 `jq`（解析 `-format=json` 的输出）；没有的话先装：`sudo apt-get install -y jq`。
+忘了命令写法，查 A、B；策略一直返回 `403`，对照 C 的真实 API 路径；手头已经有错误信息，直接查 D。想检验自己能否独立处理第 1 章的工单，试试 F 的四组练习。
+
+> **注意**：这里按用途列出命令，**不是一段从上到下运行的脚本**。先确认 `VAULT_ADDR`、当前身份和目标路径。`<...>` 是占位符，删除、撤销、恢复等操作只在确认影响范围后执行。解析 JSON 的例子需要 `jq`。
 
 ## A. 环境变量速查
 
@@ -24,8 +26,8 @@
 vault status                       # 解封状态（sealed 时退出码 2）
 vault --version                    # CLI 版本
 vault version-history              # 集群安装过的版本（Vault 1.10+；版本追踪自 1.9.0）
-vault server -dev                  # 开发模式
-vault server -config=prod.hcl      # 生产模式
+vault server -dev -dev-no-store-token  # 开发模式，另开终端执行客户端命令
+vault server -config=.lab/prod.hcl     # 第 14 章的单机实验，不是生产配置
 vault monitor -log-level=debug     # 流式日志（排障）
 vault debug -duration=2m           # 生成诊断包
 ```
@@ -36,7 +38,7 @@ vault debug -duration=2m           # 生成诊断包
 
 ```bash
 vault operator init -key-shares=5 -key-threshold=3
-vault operator unseal '<key>'
+vault operator unseal              # 按提示输入一份解封材料
 vault operator seal
 vault operator rekey -init -key-shares=5 -key-threshold=3
 vault operator generate-root -init
@@ -44,7 +46,7 @@ vault operator generate-root -init
 
 ### 存储与备份
 
-以下命令需要 Raft 集成存储（第 15 章）。在非 Raft 存储（`file`、dev 模式的 inmem）下，各命令的实测表现并不一样：
+除本地查看快照的 `inspect` 外，下列操作需要 Raft 集成存储（第 15 章）。在非 Raft 存储（`file`、dev 模式的 inmem）下，各命令的实测表现并不一样：
 `raft list-peers` 报 `No raft cluster configuration found`（退出码仍是 0）；`raft join` 报 500 `* raft backend not in use`；
 `raft snapshot save` / `restore` 则报 404 `* unsupported path`。
 
@@ -52,8 +54,9 @@ vault operator generate-root -init
 vault operator raft list-peers
 vault operator raft join https://vault-1:8200
 vault operator raft snapshot save backup.snap
-vault operator raft snapshot restore backup.snap
 vault operator raft snapshot inspect backup.snap
+# 恢复会覆盖整个目标集群的状态，先按 15.5 核对实例
+# vault operator raft snapshot restore backup.snap
 ```
 
 ### KV v2
@@ -70,8 +73,8 @@ vault kv destroy  -mount=app -versions=1 demo
 vault kv rollback -mount=app -version=2 demo
 vault kv metadata get -mount=app demo
 vault kv metadata put -mount=app -max-versions=3 -cas-required=true demo
-vault kv metadata delete -mount=app demo
 vault kv get -mount=app -output-policy demo      # 生成所需策略
+# vault kv metadata delete -mount=app demo       # 不可逆：删除全部版本和元数据
 ```
 
 ### 策略
@@ -81,7 +84,7 @@ vault policy list
 vault policy write app-read app-read.hcl
 vault policy read app-read
 vault policy fmt app-read.hcl
-vault policy delete app-read
+# vault policy delete app-read                   # 后续章节仍需该策略，练习时保留
 vault token capabilities '<token>' app/data/demo    # 查能力
 vault token capabilities app/data/demo            # 查自己
 ```
@@ -121,7 +124,7 @@ vault write auth/jwt/config oidc_discovery_url=... bound_issuer=...
 vault auth enable userpass
 vault list auth/userpass/users
 vault write auth/userpass/users/alice password=... policies=app-read
-vault login -method=userpass -field=token username=alice password=alice-pw
+vault login -no-store -method=userpass -field=token username=alice password=alice-pw
 ```
 
 ### 动态密钥与租约
@@ -131,15 +134,15 @@ vault secrets enable database
 vault write database/config/mysql-app plugin_name=mysql-database-plugin connection_url=... allowed_roles=...
 vault write database/roles/app-readonly db_name=mysql-app creation_statements="..." default_ttl=1h max_ttl=24h
 vault read database/creds/app-readonly
-vault write -f database/rotate-root/mysql-app
-vault write database/static-roles/legacy-report db_name=mysql-app username=report rotation_period=24h
+vault write database/static-roles/legacy-report db_name=mysql-app username=report_user rotation_period=24h
 vault read database/static-creds/legacy-report
 vault lease lookup '<lease_id>'
 vault lease renew -increment=1h '<lease_id>'
 vault lease revoke '<lease_id>'
-vault lease revoke -prefix database/creds/app-readonly
-vault list sys/leases/lookup/auth/token/create
+vault list sys/leases/lookup/database/creds/app-readonly
 vault write sys/leases/lookup lease_id='<lease_id>'
+# vault lease revoke -prefix database/creds/app-readonly  # 整个角色，先看 12.4
+# vault write -f database/rotate-root/mysql-app           # 更换建号用的管理员密码，先看 6.9
 ```
 
 > **注意**：静态角色名（`legacy-report`）也要出现在连接的 `allowed_roles` 里（第 6 章 6.7 有实测说明）。
@@ -153,13 +156,14 @@ vault secrets enable transit
 vault write -f transit/keys/payments
 vault write -field=ciphertext transit/encrypt/payments plaintext='<base64>'
 vault write -field=plaintext  transit/decrypt/payments ciphertext='<vault:v1:...>'
-vault write -field=ciphertext transit/rewrap/payments ciphertext='<...>'
 vault write -f transit/keys/payments/rotate
+vault write -field=ciphertext transit/rewrap/payments ciphertext='<...>'
 vault write -field=hmac transit/hmac/payments algorithm=sha2-256 input='<base64>'
 vault write -f transit/datakey/plaintext/payments
 vault read transit/keys/payments
-vault write transit/keys/payments/config deletion_allowed=true
-vault delete transit/keys/payments
+# 删除密钥会影响所有历史密文，先看第 10 章
+# vault write transit/keys/payments/config deletion_allowed=true
+# vault delete transit/keys/payments
 ```
 
 ### PKI
@@ -168,13 +172,14 @@ vault delete transit/keys/payments
 vault secrets enable pki
 vault secrets tune -max-lease-ttl=87600h pki
 vault write pki/root/generate/internal common_name="Root CA" ttl=87600h
+vault write pki/config/urls issuing_certificates=... crl_distribution_points=...
 vault write pki/roles/web-server allowed_domains=example.internal allow_subdomains=true max_ttl=720h
 vault write pki/issue/web-server common_name=api.example.internal ttl=24h
 vault write pki/revoke serial_number='<serial>'
-vault write pki/config/urls issuing_certificates=... crl_distribution_points=...
 vault read -field=certificate pki/cert/crl
-vault write pki/intermediate/generate/internal common_name="Intermediate CA"
-vault write pki/intermediate/set-signed certificate=@int.pem
+# 独立的中间 CA 挂载点，流程见 11.6
+vault write -field=csr pki_int/intermediate/generate/internal common_name="Intermediate CA" > int.csr
+vault write pki_int/intermediate/set-signed certificate=@int.pem
 ```
 
 ### 审计
@@ -184,10 +189,10 @@ vault audit list
 vault audit list -detailed
 vault audit enable file file_path=/tmp/vault-audit.log
 vault audit enable -path=file2 file file_path=/tmp/vault-audit2.log
-vault audit disable file
+# vault audit disable file           # 先确认其他通道仍可写，见 13.4
 ```
 
-> **注意**：`file_path` 必须是**服务端进程**可写的路径。以 root 运行的服务端才能写 `/var/log/...`，否则会报 `unable to open file for sink ...: permission denied`。
+> **注意**：`file_path` 必须是**服务端进程**可写的路径。创建专用日志目录并授予运行用户所需权限，不需要为了写日志把服务改成 root 运行。
 
 ### 身份与工具
 
@@ -213,9 +218,9 @@ vault read sys/internal/ui/mounts/app/data/demo   # 查看路径解析结果
 | 恢复 | `vault kv undelete -mount=app -versions=1 demo` | `app/undelete/demo` | `create`、`update` |
 | 彻底销毁 | `vault kv destroy -mount=app -versions=1 demo` | `app/destroy/demo` | `create`、`update` |
 | 删元数据 | `vault kv metadata delete -mount=app demo` | `app/metadata/demo` | `delete` |
-| 用路径语法读 | `vault kv get app/demo`（同样可用） | 先预检 `sys/internal/ui/mounts/app/demo`，再请求 `app/data/demo` | `read` on `app/data/demo`（预检端点对所有已认证 token 开放，不必写进策略） |
+| 用路径语法读 | `vault kv get app/demo`（同样可用） | 先预检 `sys/internal/ui/mounts/app/demo`，再请求 `app/data/demo` | `app/data/demo` 上的 `read`，不单独授权预检路径 |
 
-**结论**：写策略时以 **API 路径** 为准；用 CLI 时**本书统一用 `-mount=` 形式**（两种写法都能用，`vault kv get app/demo` 同样能读到值，`-mount=` 只是更直观、也更少踩路径歧义的坑）。注意两种写法**都会**先做一次预检（`-mount=` 预检 `sys/internal/ui/mounts/<挂载点>`，路径写法预检 `sys/internal/ui/mounts/<挂载点>/<路径>`），只是预检路径不同。能力列取自 `vault kv ... -output-policy` 的输出；`undelete`/`destroy` 只给 `update` 也能成功，写 `create`、`update` 更保险。
+写策略看 **API 路径**，别把 CLI 的记录名直接抄过去。两种 `kv get` 写法只是挂载预检的路径不同，最终读取的都是 `app/data/demo`。能力列参考 `-output-policy` 的输出；对 `undelete` 和 `destroy`，本书的测试环境只给 `update` 也能成功，授权时应按业务需要核对。
 
 ## D. 错误信息索引
 
@@ -247,41 +252,33 @@ vault read sys/internal/ui/mounts/app/data/demo   # 查看路径解析结果
 | Secrets Engine | 一个专门的密钥库/服务 | 可挂载的"柜子"，如 KV、数据库、PKI、Transit |
 | Auth Method | 统一登录入口 | 把外部身份换成 Vault token |
 | Policy | IAM 策略 / sudoers | 路径 + 能力的白名单，默认拒绝 |
-| Token | 会话票据 | 一切访问的凭证，有 TTL |
-| Lease | 会话/租期 | 临时凭证的寿命与回收凭据 |
+| Token | 会话票据 | 访问 Vault 的凭证，通常有有效期，可在期限内多次使用 |
+| Lease | 租约 | 跟踪动态凭据的寿命和回收操作，不是所有有期限的对象都会返回租约编号 |
 | Seal / Unseal | 开保险柜 | 启动即上锁，达到阈值才能解锁 |
 | Barrier | 静态加密层 | 磁盘上只有密文 |
 | Identity / Entity | 统一用户目录 | 多种登录方式归并到同一个"人" |
 | Audit Device | 审计日志 | 请求+响应全量记录，敏感值 HMAC |
 | Response Wrapping | 一次性取件码 | 用一次性 token 安全投递密钥 |
 
-## F. 学习路径建议
+## F. 四组自测：能独立处理最初的工单吗？
 
-**第一周（对应第 1-4 章）**
+**基础篇（第 1–4 章）：写错和删错分别怎么办？**
 
-1. 安装 Vault 2.1.x，跑通 dev 模式；
-2. 把 KV v2 的 7 组路径（`config/` + 数据面 `data/`、`delete/`、`destroy/`、`undelete/`、`metadata/` + 只读的 `subkeys/`）各敲一遍。
+用同一条测试记录演示覆盖、回滚和软删除。说出哪一步会增加版本号，哪一步能用 `undelete` 恢复，以及为什么回滚 Vault 记录不会修改数据库密码。
 
-**第二周（对应第 5-9 章）**
+**核心篇（第 5–9 章）：谁能读，服务如何换号？**
 
-1. 用 `-output-policy` 反推并写出你的第一份策略；
-2. 建两个身份（人和机器），验证最小权限与越权拒绝；
-3. 用 AppRole + Agent 让一个真实小服务从 Vault 拿配置。
+分别以 Alice 和 Runner 的身份读 `demo`、尝试读 `db/prod`。让 Agent 渲染一次新配置，解释为什么不能用同一份 `secret_id` 再登录。做了 MySQL 实验的话，再验证旧连接可用和旧账号能重新登录是两件不同的事。
 
-**第三周（对应第 10-13 章）**
+**进阶篇（第 10–13 章）：泄露后，怎样判断影响范围？**
 
-1. 用 Transit 加密一列数据，并验证"只能加密不能解密"的策略；
-2. 用 PKI 签发一张 24 小时证书，并用 Agent 自动续期；
-3. 用第 6 章建好的动态数据库角色，把一份凭据的一生走完：续期一次、放到过期（看 `mysql.user` 里的账号消失）、再重新申请一份，并确认断线重连会撞上 `1045`；
-4. 打开审计设备，观察一次完整请求的两条日志。
+验证采集端能加密却不能解密。分别说明证书序列号、租约编号和 token accessor 能收回什么。再从审计日志中找出一对请求和响应，说明怎样区分尝试读取和成功读取。
 
-**第四周（对应第 14-16 章）**
+**生产篇（第 14–16 章）：服务恢复了，数据也恢复了吗？**
 
-1. 用 file 存储跑一遍 Seal/Unseal 与重启持久化；
-2. 换 Raft 存储，做一次快照 + 恢复演练；
-3. 按第 16 章清单为你的环境打分，补上缺口。
+先用 `file` 验证重启后需要解封，再在独立的 Raft 实例里把 `after` 恢复成 `before`。按第 16 章记录恢复耗时和验证结果，列出还没有演练过的故障。
 
-## G. 官方资源（按可信度排序）
+## G. 文档与延伸阅读
 
 - Vault 文档首页：[developer.hashicorp.com/vault/docs](https://developer.hashicorp.com/vault/docs)
 - 发行说明（版本与破坏性变更）：[Release notes](https://developer.hashicorp.com/vault/docs/updates/release-notes)
@@ -294,11 +291,6 @@ vault read sys/internal/ui/mounts/app/data/demo   # 查看路径解析结果
 - CLI 参考：[developer.hashicorp.com/vault/docs/commands](https://developer.hashicorp.com/vault/docs/commands)
 - 社区讨论：[discuss.hashicorp.com/c/vault](https://discuss.hashicorp.com/c/vault)
 
-## H. 本书的版本基线（再强调一次）
+## H. 版本差异怎么查
 
-- 全部命令实测于 **Vault v2.1.1（OSS）**，环境为 Linux + Bash；
-- 写作时的受支持版本线：**2.1.x**（2.0.x 与 1.21.x 的标准维护已结束）；
-- 1.21.x 上本教程的命令同样适用，但没有 2.x 示例中的 `agent-registry/` 默认挂载；`default-ceiling` 内置策略从服务端 2.0.1 起才有，1.21.x 和 2.0.0 的策略列表都不要求有它；
-- 涉及企业版能力（Secrets Sync、MCP Server、Agent Registry 高级功能、MFA 等）的地方都已显式标注。
-
-祝你玩得开心，也祝你的密钥永远短暂、可撤销、有记录。
+示例基线是 **Vault v2.1.1 社区版**。参数不认识时用 `vault --version` 和对应子命令的 `-help` 查 CLI；路径或返回字段不同，用 `vault status` 看服务端版本，再用 `vault path-help <path>` 查当前挂载。1.21.x 没有示例中的 `agent-registry/` 默认挂载，1.21.x 和 2.0.0 也没有 `default-ceiling`，不必为匹配示例输出而手动补建。
